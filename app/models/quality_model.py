@@ -22,8 +22,6 @@ from app.models.manager import are_pyiqa_weights_cached
 from app.models.triage_model import compute_image_diagnostics
 
 
-STREAMS_PER_GPU = 3
-
 
 def _compute_exposure_score(mean_luma: float, std_luma: float) -> float:
     """Rate exposure balance and tonal contrast on a 0..100 scale."""
@@ -235,11 +233,9 @@ class ImageQualityScorer:
                 if progress_cb is not None and (cur % 4 == 0 or cur == total):
                     progress_cb(cur, total)
 
-        # Two streams per GPU hide MUSIQ's per-image Python/launch overhead.
-        n_streams = min(total, num_gpus * STREAMS_PER_GPU)
-        shards = [paths[i::n_streams] for i in range(n_streams)]
-        with ThreadPoolExecutor(max_workers=cpu_threads) as cpu_pool, ThreadPoolExecutor(max_workers=n_streams) as gpu_pool:
-            futs = [gpu_pool.submit(_gpu_worker, i % num_gpus, shard, cpu_pool) for i, shard in enumerate(shards)]
+        shards = [paths[i::num_gpus] for i in range(num_gpus)]
+        with ThreadPoolExecutor(max_workers=cpu_threads) as cpu_pool, ThreadPoolExecutor(max_workers=num_gpus) as gpu_pool:
+            futs = [gpu_pool.submit(_gpu_worker, i, shard, cpu_pool) for i, shard in enumerate(shards)]
             for f in futs:
                 f.result()
 
