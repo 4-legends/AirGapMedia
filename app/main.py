@@ -9,7 +9,7 @@ from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -23,7 +23,7 @@ from app.quarantine import (
     restore_from_quarantine,
 )
 from app.services.duplicates import recluster_cached, scan_duplicates
-from app.services.jobs import get_job_store
+from app.services.jobs import JobBusyError, get_job_store
 from app.services.triage import scan_backup
 from app.services.upscale import upscale_folder, upscale_single_file, upscale_uploaded_bytes
 
@@ -34,6 +34,20 @@ app = FastAPI(title="AirGapMedia", version="0.1.0")
 
 _ROOTS_LOCK = threading.Lock()
 _ALLOWED_ROOTS: set[Path] = {OUTPUTS_DIR.resolve()}
+
+
+@app.exception_handler(JobBusyError)
+async def _job_busy_handler(_request: Any, exc: JobBusyError) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+async def _run_exclusive(kind: str, fn: Any, *args: Any) -> Any:
+    """Run a synchronous heavy operation under the global one-task-at-a-time lock."""
+    def _wrapped() -> Any:
+        with get_job_store().exclusive_task(kind):
+            return fn(*args)
+
+    return await run_in_threadpool(_wrapped)
 
 
 def register_allowed_root(path: Path) -> Path:
@@ -135,7 +149,7 @@ async def api_duplicates_scan(req: DuplicateScanRequest) -> dict[str, Any]:
 async def api_duplicates_recluster(req: DuplicateScanRequest) -> dict[str, Any]:
     root = _require_dir(req.root_dir)
     try:
-        return await run_in_threadpool(recluster_cached, root, req.threshold)
+        return await _run_exclusive("recluster", recluster_cached, root, req.threshold)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -155,7 +169,8 @@ async def api_upscale_upload(
     if not content:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
     try:
-        result = await run_in_threadpool(
+        result = await _run_exclusive(
+            "upscale_single",
             upscale_uploaded_bytes,
             file.filename or "upload.png",
             content,
@@ -189,7 +204,8 @@ async def api_upscale_path(req: UpscalePathRequest) -> dict[str, Any]:
         resolved = target.resolve()
         register_allowed_root(resolved.parent)
         try:
-            res = await run_in_threadpool(
+            res = await _run_exclusive(
+                "upscale_single",
                 upscale_single_file,
                 resolved,
                 None,
@@ -255,7 +271,8 @@ async def api_download(path: str = Query(...)) -> FileResponse:
 @app.post("/api/quarantine/move")
 async def api_quarantine_move(req: QuarantineMoveRequest) -> dict[str, Any]:
     root = _require_dir(req.root_dir)
-    return await run_in_threadpool(
+    return await _run_exclusive(
+        "quarantine_move",
         move_to_quarantine,
         root,
         req.paths,
@@ -278,7 +295,8 @@ async def api_quarantine_list(
 @app.post("/api/quarantine/restore")
 async def api_quarantine_restore(req: QuarantineRestoreRequest) -> dict[str, Any]:
     root = _require_dir(req.root_dir)
-    return await run_in_threadpool(
+    return await _run_exclusive(
+        "quarantine_restore",
         restore_from_quarantine,
         root,
         req.entry_ids,
@@ -292,7 +310,7 @@ async def api_quarantine_purge(req: QuarantinePurgeRequest) -> dict[str, Any]:
     if not req.confirm:
         raise HTTPException(status_code=400, detail="Explicit confirm=true is required to permanently delete files")
     root = _require_dir(req.root_dir)
-    return await run_in_threadpool(purge_quarantine, root, req.entry_ids, req.category)
+    return await _run_exclusive("quarantine_purge", purge_quarantine, root, req.entry_ids, req.category)
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

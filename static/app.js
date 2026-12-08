@@ -96,14 +96,20 @@ function openLightbox(path, caption) {
 async function refreshStatus() {
   try {
     const st = await apiJson("/api/status");
-    const gpuName = st.gpu?.name ? `${st.gpu.name} (${st.gpu.vram_free_mb || "?"} MB free)` : "CPU Mode";
+    const gpuCount = st.gpu?.count || 0;
+    const gpuName = gpuCount
+      ? `${gpuCount}× ${st.gpu.name} (${st.gpu.vram_free_mb || "?"} MB free)`
+      : "CPU Mode";
     const modeTag = st.airgap_mode ? "AIRGAP OFFLINE" : "LOCAL";
     const cachedCount = Object.values(st.models || {}).filter((m) => m.cached).length;
-    $("status-text").textContent = `${modeTag} · ${gpuName} · ${cachedCount}/4 Models Cached`;
+    const busy = st.active_job ? ` · BUSY: ${st.active_job.kind} (${st.active_job.stage})` : "";
+    $("status-text").textContent = `${modeTag} · ${gpuName} · ${st.cpu_workers} CPU · ${cachedCount}/4 Models${busy}`;
+    document.querySelector("#status-badge .dot").style.background = st.active_job ? "var(--warn)" : "var(--good)";
   } catch (err) {
     $("status-text").textContent = "Status unavailable";
   }
 }
+setInterval(refreshStatus, 3000);
 
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {

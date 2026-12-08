@@ -1,8 +1,9 @@
-"""Singleton model lifecycle manager, VRAM cleanup, and local cache status."""
+"""Singleton multi-GPU model lifecycle manager, VRAM cleanup, and local cache status."""
 
 from __future__ import annotations
 
 import gc
+import os
 import threading
 from pathlib import Path
 from typing import Any
@@ -48,29 +49,36 @@ def is_upscaler_cached() -> bool:
 
 
 class ModelManager:
-    """Thread-safe lazy loader and memory manager for the 4 task-specific local models."""
+    """Thread-safe lazy loader and multi-GPU memory manager for the 4 task-specific local models."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._models: dict[str, Any] = {}
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+            self.devices = [torch.device(f"cuda:{i}") for i in range(torch.cuda.device_count())]
+        else:
+            self.devices = [torch.device("cpu")]
+        self.device = self.devices[0]
+        self.cpu_workers = max(2, os.cpu_count() or 4)
 
     def unload_all(self, except_key: str | None = None) -> None:
-        """Unload cached models (optionally keeping except_key) and release GPU memory."""
+        """Unload cached models (keeping keys prefixed by except_key) and release VRAM across all GPUs."""
         with self._lock:
-            keys = [k for k in self._models if k != except_key]
+            keys = [k for k in self._models if not (except_key and k.startswith(except_key))]
             for k in keys:
                 self._models.pop(k, None)
         gc.collect()
         if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+            for idx in range(torch.cuda.device_count()):
+                with torch.cuda.device(idx):
+                    torch.cuda.empty_cache()
 
     def get_triage_classifier(self) -> Any:
         with self._lock:
             if "triage" not in self._models:
                 from app.models.triage_model import ImageTriageClassifier
 
-                self._models["triage"] = ImageTriageClassifier(device=self.device)
+                self._models["triage"] = ImageTriageClassifier(devices=self.devices)
             return self._models["triage"]
 
     def get_dedup_embedder(self) -> Any:
@@ -78,7 +86,7 @@ class ModelManager:
             if "dedup" not in self._models:
                 from app.models.dedup_model import DuplicateEmbedder
 
-                self._models["dedup"] = DuplicateEmbedder(device=self.device)
+                self._models["dedup"] = DuplicateEmbedder(devices=self.devices)
             return self._models["dedup"]
 
     def get_quality_scorer(self) -> Any:
@@ -86,34 +94,49 @@ class ModelManager:
             if "quality" not in self._models:
                 from app.models.quality_model import ImageQualityScorer
 
-                self._models["quality"] = ImageQualityScorer(device=self.device)
+                self._models["quality"] = ImageQualityScorer(devices=self.devices)
             return self._models["quality"]
 
-    def get_upscaler(self) -> Any:
+    def get_upscaler(self, device: torch.device | None = None) -> Any:
+        dev = device or self.device
+        key = f"upscaler:{dev}"
         with self._lock:
-            if "upscaler" not in self._models:
+            if key not in self._models:
                 from app.models.upscaler_model import Upscaler4K
 
-                self._models["upscaler"] = Upscaler4K(device=self.device)
-            return self._models["upscaler"]
+                self._models[key] = Upscaler4K(device=dev)
+            return self._models[key]
+
+    def get_upscalers(self) -> list[Any]:
+        """Return one Upscaler4K replica per available GPU for parallel batch upscaling."""
+        return [self.get_upscaler(dev) for dev in self.devices]
 
     def get_system_status(self) -> dict[str, Any]:
-        """Report local compute hardware, privacy mode, and local model cache readiness."""
-        gpu_info: dict[str, Any] = {
-            "available": torch.cuda.is_available(),
-            "device": str(self.device),
-            "name": None,
-            "vram_free_mb": None,
-            "vram_total_mb": None,
-        }
+        """Report local compute hardware, privacy mode, active job, and local model cache readiness."""
+        from app.services.jobs import get_job_store
+
+        gpus: list[dict[str, Any]] = []
         if torch.cuda.is_available():
-            try:
-                free_b, total_b = torch.cuda.mem_get_info(0)
-                gpu_info["name"] = torch.cuda.get_device_name(0)
-                gpu_info["vram_free_mb"] = round(free_b / (1024 * 1024))
-                gpu_info["vram_total_mb"] = round(total_b / (1024 * 1024))
-            except Exception:
-                gpu_info["name"] = torch.cuda.get_device_name(0)
+            for idx in range(torch.cuda.device_count()):
+                entry: dict[str, Any] = {"index": idx, "name": torch.cuda.get_device_name(idx)}
+                try:
+                    free_b, total_b = torch.cuda.mem_get_info(idx)
+                    entry["vram_free_mb"] = round(free_b / (1024 * 1024))
+                    entry["vram_total_mb"] = round(total_b / (1024 * 1024))
+                except Exception:
+                    entry["vram_free_mb"] = None
+                    entry["vram_total_mb"] = None
+                gpus.append(entry)
+
+        gpu_info: dict[str, Any] = {
+            "available": bool(gpus),
+            "count": len(gpus),
+            "device": str(self.device),
+            "name": gpus[0]["name"] if gpus else None,
+            "vram_free_mb": sum(g["vram_free_mb"] or 0 for g in gpus) if gpus else None,
+            "vram_total_mb": sum(g["vram_total_mb"] or 0 for g in gpus) if gpus else None,
+            "gpus": gpus,
+        }
 
         with self._lock:
             loaded_keys = list(self._models.keys())
@@ -141,13 +164,15 @@ class ModelManager:
                 "model_id": UPSCALER_FILENAME,
                 "task": "4K Image Super-Resolution",
                 "cached": is_upscaler_cached(),
-                "loaded": "upscaler" in loaded_keys,
+                "loaded": any(k.startswith("upscaler:") for k in loaded_keys),
             },
         }
         return {
             "airgap_mode": LOCAL_ONLY,
             "telemetry_disabled": True,
+            "cpu_workers": self.cpu_workers,
             "gpu": gpu_info,
+            "active_job": get_job_store().get_active(),
             "models": models_status,
             "all_models_cached": all(m["cached"] for m in models_status.values()),
         }

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import threading
 from collections import defaultdict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,7 @@ from app.models.quality_model import rank_duplicate_group
 
 _CACHE_LOCK = threading.Lock()
 _EMBEDDING_CACHE: dict[str, dict[str, Any]] = {}
+_CPU_WORKERS = max(2, os.cpu_count() or 4)
 
 
 def _sha256_file(path: Path) -> str:
@@ -26,6 +29,11 @@ def _sha256_file(path: Path) -> str:
         while chunk := f.read(1024 * 1024):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _parallel_hashes(paths: list[Path]) -> list[str]:
+    with ThreadPoolExecutor(max_workers=_CPU_WORKERS) as pool:
+        return list(pool.map(_sha256_file, paths))
 
 
 def _merge_exact_and_visual_clusters(
@@ -69,12 +77,20 @@ def _score_and_rank_clusters(
     if needed_indices:
         manager.unload_all(except_key="quality")
         scorer = manager.get_quality_scorer()
-        total = len(needed_indices)
-        for pos, idx in enumerate(needed_indices, start=1):
+        needed_paths = [paths[idx] for idx in needed_indices]
+        scored = scorer.score_paths(
+            needed_paths,
+            progress_cb=(
+                (lambda done, tot: progress_cb(stage="Scoring duplicate photos (MUSIQ + AVA)", current=done, total=tot))
+                if progress_cb is not None
+                else None
+            ),
+        )
+        for idx in needed_indices:
             p = paths[idx]
-            try:
-                cached_scores[p] = scorer.score_path(p)
-            except Exception:
+            if p in scored:
+                cached_scores[p] = scored[p]
+            else:
                 w, h = dims[idx]
                 cached_scores[p] = {
                     "musiq_tech": 0.0,
@@ -86,8 +102,6 @@ def _score_and_rank_clusters(
                     "width": w,
                     "height": h,
                 }
-            if progress_cb is not None and (pos % 4 == 0 or pos == total):
-                progress_cb(stage="Scoring duplicate photos (MUSIQ + AVA)", current=pos, total=total)
 
     root = Path(cache_entry["root_dir"])
     clusters: list[dict[str, Any]] = []
@@ -159,11 +173,13 @@ def scan_duplicates(
     all_images = [p for p in iter_files(root, skip_junk_dirs=True) if is_image_file(p)]
     readable_paths: list[Path] = []
     dims_map: dict[Path, tuple[int, int]] = {}
-    for p in all_images:
-        dims = probe_image(p)
-        if dims is not None:
-            readable_paths.append(p)
-            dims_map[p] = dims
+    with ThreadPoolExecutor(max_workers=_CPU_WORKERS) as pool:
+        for idx, (p, dims) in enumerate(zip(all_images, pool.map(probe_image, all_images)), start=1):
+            if dims is not None:
+                readable_paths.append(p)
+                dims_map[p] = dims
+            if progress_cb is not None and (idx % 200 == 0 or idx == len(all_images)):
+                progress_cb(stage="Checking image integrity", current=idx, total=len(all_images))
 
     if len(readable_paths) < 2:
         entry = {
@@ -171,7 +187,7 @@ def scan_duplicates(
             "paths": readable_paths,
             "dims": [dims_map[p] for p in readable_paths],
             "sizes": [p.stat().st_size for p in readable_paths],
-            "hashes": [_sha256_file(p) for p in readable_paths],
+            "hashes": _parallel_hashes(readable_paths),
             "embeddings": np.empty((len(readable_paths), 768), dtype=np.float32),
             "scores": {},
         }
@@ -182,24 +198,26 @@ def scan_duplicates(
     mgr.unload_all(except_key="dedup")
     embedder = mgr.get_dedup_embedder()
     if progress_cb is not None:
-        progress_cb(stage="Extracting DINOv2 embeddings", current=0, total=len(readable_paths))
+        progress_cb(stage="Extracting DINOv2 embeddings (all GPUs)", current=0, total=len(readable_paths))
 
     valid_paths, embeddings = embedder.embed_paths(
         readable_paths,
-        batch_size=32,
+        batch_size=64,
         progress_cb=(
-            (lambda done, tot: progress_cb(stage="Extracting DINOv2 embeddings", current=done, total=tot))
+            (lambda done, tot: progress_cb(stage="Extracting DINOv2 embeddings (all GPUs)", current=done, total=tot))
             if progress_cb is not None
             else None
         ),
     )
 
+    if progress_cb is not None:
+        progress_cb(stage="Hashing files", current=0, total=len(valid_paths))
     entry = {
         "root_dir": str(root),
         "paths": valid_paths,
         "dims": [dims_map[p] for p in valid_paths],
         "sizes": [p.stat().st_size for p in valid_paths],
-        "hashes": [_sha256_file(p) for p in valid_paths],
+        "hashes": _parallel_hashes(valid_paths),
         "embeddings": embeddings,
         "scores": {},
     }

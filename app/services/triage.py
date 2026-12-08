@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,8 @@ from app.models.manager import ModelManager, get_model_manager
 _COPY_NAME_RE = re.compile(r"(?:\(\d+\)|copy|duplicate|_\d+)$", re.IGNORECASE)
 
 _ACTION_ORDER = {"discard": 0, "review": 1, "keep": 2}
+
+_CPU_WORKERS = max(2, os.cpu_count() or 4)
 
 
 def _hash_file(path: Path, partial: bool = False) -> str:
@@ -98,9 +102,8 @@ def scan_backup(
     dims_by_path: dict[Path, tuple[int, int]] = {}
     total_bytes = 0
 
-    for idx, fpath in enumerate(all_files, start=1):
-        stat = fpath.stat()
-        size_bytes = stat.st_size
+    for fpath in all_files:
+        size_bytes = fpath.stat().st_size
         sizes_by_path[fpath] = size_bytes
         total_bytes += size_bytes
 
@@ -109,19 +112,23 @@ def scan_backup(
             cat, action, reason = det
             items.append(_make_item(fpath, root, size_bytes, cat, action, reason, 1.0))
             continue
-
-        if is_image_file(fpath):
-            dims = probe_image(fpath)
-            if dims is None:
-                items.append(
-                    _make_item(fpath, root, size_bytes, "corrupt_media", "discard", "Corrupt or unreadable image file", 1.0)
-                )
-                continue
-            dims_by_path[fpath] = dims
-
         candidates_for_dedup.append(fpath)
-        if idx % 200 == 0 or idx == total_files:
-            _report("Checking file integrity", idx, total_files)
+
+    # Probe image integrity on all CPU cores (PIL releases the GIL while decoding).
+    image_candidates = [p for p in candidates_for_dedup if is_image_file(p)]
+    corrupt: set[Path] = set()
+    with ThreadPoolExecutor(max_workers=_CPU_WORKERS) as pool:
+        for idx, (p, dims) in enumerate(zip(image_candidates, pool.map(probe_image, image_candidates)), start=1):
+            if dims is None:
+                corrupt.add(p)
+                items.append(
+                    _make_item(p, root, sizes_by_path[p], "corrupt_media", "discard", "Corrupt or unreadable image file", 1.0)
+                )
+            else:
+                dims_by_path[p] = dims
+            if idx % 200 == 0 or idx == len(image_candidates):
+                _report("Checking image integrity", idx, len(image_candidates))
+    candidates_for_dedup = [p for p in candidates_for_dedup if p not in corrupt]
 
     # Pass 2: Size + partial/full SHA-256 exact duplicate detection across all remaining files.
     _report("Detecting exact duplicate files", 0, len(candidates_for_dedup))
@@ -129,43 +136,41 @@ def scan_backup(
     for fpath in candidates_for_dedup:
         by_size[sizes_by_path[fpath]].append(fpath)
 
-    keepers: list[Path] = []
-    for size_val, group in by_size.items():
-        if len(group) == 1:
-            keepers.append(group[0])
-            continue
+    keepers: list[Path] = [g[0] for g in by_size.values() if len(g) == 1]
+    multi = [p for g in by_size.values() if len(g) > 1 for p in g]
 
-        by_partial: dict[str, list[Path]] = defaultdict(list)
-        for p in group:
-            by_partial[_hash_file(p, partial=True)].append(p)
+    with ThreadPoolExecutor(max_workers=_CPU_WORKERS) as pool:
+        partial_hashes = dict(zip(multi, pool.map(lambda p: _hash_file(p, partial=True), multi)))
+        by_partial: dict[tuple[int, str], list[Path]] = defaultdict(list)
+        for p in multi:
+            by_partial[(sizes_by_path[p], partial_hashes[p])].append(p)
 
-        for p_group in by_partial.values():
-            if len(p_group) == 1:
-                keepers.append(p_group[0])
-                continue
+        need_full = [p for g in by_partial.values() if len(g) > 1 for p in g]
+        keepers.extend(g[0] for g in by_partial.values() if len(g) == 1)
+        full_hashes = dict(zip(need_full, pool.map(lambda p: _hash_file(p, partial=False), need_full)))
 
-            by_full: dict[str, list[Path]] = defaultdict(list)
-            for p in p_group:
-                by_full[_hash_file(p, partial=False)].append(p)
+    by_full: dict[tuple[int, str], list[Path]] = defaultdict(list)
+    for p in need_full:
+        by_full[(sizes_by_path[p], full_hashes[p])].append(p)
 
-            for dup_group in by_full.values():
-                ordered = sorted(dup_group, key=lambda p: _keeper_sort_key(p, root))
-                keeper = ordered[0]
-                keepers.append(keeper)
-                keeper_rel = keeper.relative_to(root).as_posix()
-                for redundant in ordered[1:]:
-                    items.append(
-                        _make_item(
-                            redundant,
-                            root,
-                            sizes_by_path[redundant],
-                            "exact_duplicate",
-                            "discard",
-                            f"Exact duplicate of {keeper_rel}",
-                            1.0,
-                            dims=dims_by_path.get(redundant),
-                        )
-                    )
+    for dup_group in by_full.values():
+        ordered = sorted(dup_group, key=lambda p: _keeper_sort_key(p, root))
+        keeper = ordered[0]
+        keepers.append(keeper)
+        keeper_rel = keeper.relative_to(root).as_posix()
+        for redundant in ordered[1:]:
+            items.append(
+                _make_item(
+                    redundant,
+                    root,
+                    sizes_by_path[redundant],
+                    "exact_duplicate",
+                    "discard",
+                    f"Exact duplicate of {keeper_rel}",
+                    1.0,
+                    dims=dims_by_path.get(redundant),
+                )
+            )
 
     # Pass 3: Dedicated SigLIP2 + OpenCV diagnostics on valid non-duplicate images.
     valid_images = [p for p in keepers if p in dims_by_path]
@@ -181,7 +186,7 @@ def scan_backup(
         _report("Running SigLIP2 AI vision triage", 0, len(valid_images))
         vision_results = classifier.classify_paths(
             valid_images,
-            batch_size=16,
+            batch_size=64,
             progress_cb=lambda done, tot: _report("Running SigLIP2 AI vision triage", done, tot),
         )
         for p in valid_images:

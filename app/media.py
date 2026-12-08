@@ -20,16 +20,21 @@ def is_image_file(path: Path) -> bool:
     return path.suffix.lower() in IMAGE_EXTENSIONS
 
 
-def _load_transposed(path: Path, mode: str) -> Image.Image:
+def _load_transposed(path: Path, mode: str, draft_size: int | None = None) -> Image.Image:
     with Image.open(path) as img:
+        if draft_size is not None and img.format == "JPEG":
+            img.draft("RGB", (draft_size, draft_size))
         img.load()
         transposed = ImageOps.exif_transpose(img)
         return transposed.convert(mode)
 
 
-def load_image_rgb(path: Path) -> Image.Image:
-    """Load an image with EXIF orientation applied and convert to RGB."""
-    return _load_transposed(path, "RGB")
+def load_image_rgb(path: Path, draft_size: int | None = None) -> Image.Image:
+    """Load an image with EXIF orientation applied and convert to RGB.
+
+    When draft_size is provided, JPEGs use fast libjpeg subsampled decoding.
+    """
+    return _load_transposed(path, "RGB", draft_size=draft_size)
 
 
 def load_image_rgba(path: Path) -> Image.Image:
@@ -41,11 +46,15 @@ def probe_image(path: Path) -> tuple[int, int] | None:
     """Verify image readability and return EXIF-adjusted (width, height), or None if corrupt."""
     try:
         with Image.open(path) as img:
-            img.verify()
-        with Image.open(path) as img:
+            width, height = img.size
+            exif = img.getexif()
+            orientation = exif.get(274) if exif else None
+            if orientation in (5, 6, 7, 8):
+                width, height = height, width
+            # Fast subsampled decode for JPEGs; full decode for other formats to catch truncation.
+            if img.format == "JPEG":
+                img.draft("RGB", (256, 256))
             img.load()
-            transposed = ImageOps.exif_transpose(img)
-            width, height = transposed.size
         if width <= 0 or height <= 0:
             return None
         return (width, height)

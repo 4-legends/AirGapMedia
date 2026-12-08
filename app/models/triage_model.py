@@ -1,8 +1,11 @@
-"""Dedicated image triage classifier (SigLIP2) and OpenCV image diagnostics."""
+"""Dedicated multi-GPU image triage classifier (SigLIP2) and OpenCV image diagnostics."""
 
 from __future__ import annotations
 
+import os
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +50,11 @@ def compute_image_diagnostics(img_rgb: Image.Image) -> dict[str, Any]:
     max_side = max(h, w)
     if max_side > 512:
         scale = 512.0 / max_side
-        arr = cv2.resize(arr, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+        arr = cv2.resize(
+            arr,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
 
     gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
     sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
@@ -68,76 +75,115 @@ def compute_image_diagnostics(img_rgb: Image.Image) -> dict[str, Any]:
     }
 
 
-class ImageTriageClassifier:
-    """Zero-shot SigLIP2 classifier categorizing phone photos into backup triage buckets."""
+def _decode_for_triage(path: Path) -> tuple[Path, Image.Image, dict[str, Any]] | None:
+    try:
+        # 512px draft decode is 5-10x faster on large phone JPEGs while preserving 384px SigLIP2 detail.
+        img = load_image_rgb(path, draft_size=512)
+        return (path, img, compute_image_diagnostics(img))
+    except Exception:
+        return None
 
-    def __init__(self, device: torch.device | None = None) -> None:
-        self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        dtype = torch.float16 if self.device.type == "cuda" else torch.float32
-        self.processor = AutoProcessor.from_pretrained(TRIAGE_MODEL_ID, local_files_only=LOCAL_ONLY)
-        self.model = AutoModel.from_pretrained(
-            TRIAGE_MODEL_ID,
-            dtype=dtype,
-            local_files_only=LOCAL_ONLY,
-        ).to(self.device)
-        self.model.eval()
+
+class ImageTriageClassifier:
+    """Zero-shot SigLIP2 classifier running across all available CUDA GPUs in parallel."""
+
+    def __init__(
+        self,
+        device: torch.device | None = None,
+        devices: list[torch.device] | None = None,
+    ) -> None:
+        if devices:
+            self.devices = list(devices)
+        elif device is not None:
+            self.devices = [device]
+        elif torch.cuda.is_available():
+            self.devices = [torch.device(f"cuda:{i}") for i in range(torch.cuda.device_count())]
+        else:
+            self.devices = [torch.device("cpu")]
+
         self.labels = [lbl for lbl, _ in TRIAGE_PROMPTS]
         self.prompts = [prompt for _, prompt in TRIAGE_PROMPTS]
+        self._replicas: list[tuple[torch.device, Any, Any]] = []
+        for dev in self.devices:
+            dtype = torch.float16 if dev.type == "cuda" else torch.float32
+            proc = AutoProcessor.from_pretrained(TRIAGE_MODEL_ID, local_files_only=LOCAL_ONLY)
+            mdl = AutoModel.from_pretrained(
+                TRIAGE_MODEL_ID,
+                dtype=dtype,
+                local_files_only=LOCAL_ONLY,
+            ).to(dev)
+            mdl.eval()
+            self._replicas.append((dev, proc, mdl))
 
     def classify_paths(
         self,
         paths: list[Path],
-        batch_size: int = 16,
+        batch_size: int = 64,
         progress_cb: Callable[[int, int], None] | None = None,
     ) -> dict[Path, dict[str, Any]]:
-        """Classify valid images and return category, confidence, probabilities, and diagnostics."""
-        results: dict[Path, dict[str, Any]] = {}
+        """Classify valid images across all GPUs with parallel CPU pre-decoding."""
         total = len(paths)
+        if total == 0:
+            return {}
+
+        num_workers = min(len(self._replicas), total)
+        decode_threads = max(2, (os.cpu_count() or 4) // num_workers)
+        results: dict[Path, dict[str, Any]] = {}
+        lock = threading.Lock()
         processed = 0
 
-        for start in range(0, total, batch_size):
-            batch_paths = paths[start : start + batch_size]
-            images: list[Image.Image] = []
-            valid_paths: list[Path] = []
-            diagnostics_list: list[dict[str, Any]] = []
+        def _run_shard(replica_idx: int, shard_paths: list[Path]) -> None:
+            nonlocal processed
+            dev, processor, model = self._replicas[replica_idx]
+            with ThreadPoolExecutor(max_workers=decode_threads) as pool:
+                for start in range(0, len(shard_paths), batch_size):
+                    batch_paths = shard_paths[start : start + batch_size]
+                    decoded = [d for d in pool.map(_decode_for_triage, batch_paths) if d is not None]
 
-            for p in batch_paths:
-                try:
-                    img = load_image_rgb(p)
-                except Exception:
-                    continue
-                images.append(img)
-                valid_paths.append(p)
-                diagnostics_list.append(compute_image_diagnostics(img))
+                    batch_out: dict[Path, dict[str, Any]] = {}
+                    if decoded:
+                        valid_paths = [d[0] for d in decoded]
+                        images = [d[1] for d in decoded]
+                        diags = [d[2] for d in decoded]
+                        inputs = processor(
+                            text=self.prompts,
+                            images=images,
+                            padding="max_length",
+                            max_length=64,
+                            truncation=True,
+                            return_tensors="pt",
+                        )
+                        inputs = {k: v.to(dev, non_blocking=True) for k, v in inputs.items()}
+                        with torch.inference_mode():
+                            outputs = model(**inputs)
+                            logits = outputs.logits_per_image.float()
+                            sig_probs = torch.sigmoid(logits).cpu().numpy()
+                            rel_probs = torch.softmax(logits, dim=-1).cpu().numpy()
 
-            if images:
-                inputs = self.processor(
-                    text=self.prompts,
-                    images=images,
-                    padding="max_length",
-                    max_length=64,
-                    truncation=True,
-                    return_tensors="pt",
-                )
-                inputs = {k: v.to(self.device) for k, v in inputs.items()}
-                with torch.inference_mode():
-                    outputs = self.model(**inputs)
-                    logits = outputs.logits_per_image.float()
-                    sig_probs = torch.sigmoid(logits).cpu().numpy()
-                    rel_probs = torch.softmax(logits, dim=-1).cpu().numpy()
+                        for p, diag, s_row, r_row in zip(valid_paths, diags, sig_probs, rel_probs):
+                            best_idx = int(np.argmax(r_row))
+                            probs_map = {lbl: round(float(s_row[i]), 4) for i, lbl in enumerate(self.labels)}
+                            batch_out[p] = {
+                                "category": self.labels[best_idx],
+                                "confidence": round(float(r_row[best_idx]), 4),
+                                "sigmoid_probs": probs_map,
+                                "diagnostics": diag,
+                            }
 
-                for p, diag, s_row, r_row in zip(valid_paths, diagnostics_list, sig_probs, rel_probs):
-                    best_idx = int(np.argmax(r_row))
-                    probs_map = {lbl: round(float(s_row[i]), 4) for i, lbl in enumerate(self.labels)}
-                    results[p] = {
-                        "category": self.labels[best_idx],
-                        "confidence": round(float(r_row[best_idx]), 4),
-                        "sigmoid_probs": probs_map,
-                        "diagnostics": diag,
-                    }
+                    with lock:
+                        results.update(batch_out)
+                        processed += len(batch_paths)
+                        cur = processed
+                    if progress_cb is not None:
+                        progress_cb(cur, total)
 
-            processed += len(batch_paths)
-            if progress_cb is not None:
-                progress_cb(processed, total)
+        if num_workers == 1:
+            _run_shard(0, paths)
+        else:
+            shards = [paths[i::num_workers] for i in range(num_workers)]
+            with ThreadPoolExecutor(max_workers=num_workers) as gpu_pool:
+                futs = [gpu_pool.submit(_run_shard, i, shard) for i, shard in enumerate(shards)]
+                for f in futs:
+                    f.result()
 
         return results

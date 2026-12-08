@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import threading
 import time
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +47,7 @@ def upscale_single_file(
     output_format: str = "png",
     enhance_existing_4k: bool = True,
     manager: ModelManager | None = None,
+    upscaler: Any | None = None,
 ) -> dict[str, Any]:
     """Upscale one image file via RealESRGAN_x4plus without overwriting the original."""
     src = Path(input_path).resolve()
@@ -79,8 +82,9 @@ def upscale_single_file(
         }
 
     mgr = manager or get_model_manager()
-    mgr.unload_all(except_key="upscaler")
-    upscaler = mgr.get_upscaler()
+    if upscaler is None:
+        mgr.unload_all(except_key="upscaler")
+        upscaler = mgr.get_upscaler()
 
     t0 = time.perf_counter()
     res = upscaler.upscale_image(
@@ -146,36 +150,55 @@ def upscale_folder(
         progress_cb(stage="Upscaling images to 4K", current=0, total=total)
 
     mgr = manager or get_model_manager()
+    mgr.unload_all(except_key="upscaler")
+    upscalers = mgr.get_upscalers()
     results: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
-    skipped_count = 0
-    upscaled_count = 0
+    lock = threading.Lock()
+    done = 0
     t0 = time.perf_counter()
 
-    for idx, src in enumerate(image_files, start=1):
-        rel = src.relative_to(root)
-        dest = (out_root / rel).with_suffix(ext)
-        if dest.resolve() == src.resolve():
-            dest = dest.with_name(f"{dest.stem}_4k{dest.suffix}")
-        try:
-            res = upscale_single_file(
-                src,
-                output_path=dest,
-                mode=mode,
-                output_format=output_format,
-                enhance_existing_4k=enhance_existing_4k,
-                manager=mgr,
-            )
-            results.append(res)
-            if res.get("skipped"):
-                skipped_count += 1
-            else:
-                upscaled_count += 1
-        except Exception as exc:
-            errors.append({"path": str(src), "error": str(exc)})
+    def _worker(upscaler: Any, shard: list[Path]) -> None:
+        nonlocal done
+        for src in shard:
+            rel = src.relative_to(root)
+            dest = (out_root / rel).with_suffix(ext)
+            if dest.resolve() == src.resolve():
+                dest = dest.with_name(f"{dest.stem}_4k{dest.suffix}")
+            res: dict[str, Any] | None = None
+            err: dict[str, str] | None = None
+            try:
+                res = upscale_single_file(
+                    src,
+                    output_path=dest,
+                    mode=mode,
+                    output_format=output_format,
+                    enhance_existing_4k=enhance_existing_4k,
+                    manager=mgr,
+                    upscaler=upscaler,
+                )
+            except Exception as exc:
+                err = {"path": str(src), "error": str(exc)}
+            with lock:
+                if res is not None:
+                    results.append(res)
+                if err is not None:
+                    errors.append(err)
+                done += 1
+                cur = done
+            if progress_cb is not None:
+                progress_cb(stage=f"Upscaling images to 4K ({len(upscalers)} GPU)", current=cur, total=total)
 
-        if progress_cb is not None:
-            progress_cb(stage="Upscaling images to 4K", current=idx, total=total)
+    # One worker thread per GPU, each with its own RealESRGAN replica.
+    shards = [image_files[i :: len(upscalers)] for i in range(len(upscalers))]
+    with ThreadPoolExecutor(max_workers=len(upscalers)) as pool:
+        futs = [pool.submit(_worker, up, shard) for up, shard in zip(upscalers, shards) if shard]
+        for f in futs:
+            f.result()
+
+    results.sort(key=lambda r: r["input_path"])
+    skipped_count = sum(1 for r in results if r.get("skipped"))
+    upscaled_count = len(results) - skipped_count
 
     return {
         "folder_path": str(root),

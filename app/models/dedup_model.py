@@ -1,9 +1,13 @@
-"""Dedicated visual similarity embedder (DINOv2) and anchor clustering."""
+"""Dedicated multi-GPU visual similarity embedder (DINOv2) and anchor clustering."""
 
 from __future__ import annotations
 
+import os
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -31,7 +35,6 @@ def cluster_embeddings(
     norms = np.linalg.norm(emb, axis=1, keepdims=True)
     emb = emb / np.maximum(norms, 1e-12)
 
-    # Compute row similarity in chunks to avoid O(N^2) memory spikes on large photo backups.
     chunk_size = 512
     assigned = np.zeros(n, dtype=bool)
     clusters: list[list[tuple[int, float]]] = []
@@ -52,7 +55,6 @@ def cluster_embeddings(
             if len(matches) < 2:
                 continue
             group = [(int(idx), float(min(1.0, sims[idx]))) for idx in matches]
-            # Anchor always first, remaining sorted by descending similarity then index.
             group.sort(key=lambda pair: (pair[0] != anchor, -pair[1], pair[0]))
             for idx, _ in group:
                 assigned[idx] = True
@@ -61,58 +63,101 @@ def cluster_embeddings(
     return clusters
 
 
-class DuplicateEmbedder:
-    """Extracts L2-normalized DINOv2 CLS embeddings for near-duplicate photo clustering."""
+def _decode_for_dedup(item: tuple[int, Path]) -> tuple[int, Path, Image.Image] | None:
+    idx, path = item
+    try:
+        return (idx, path, load_image_rgb(path, draft_size=512))
+    except Exception:
+        return None
 
-    def __init__(self, device: torch.device | None = None) -> None:
-        self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        dtype = torch.float16 if self.device.type == "cuda" else torch.float32
-        self.processor = AutoImageProcessor.from_pretrained(DEDUP_MODEL_ID, local_files_only=LOCAL_ONLY)
-        self.model = AutoModel.from_pretrained(
-            DEDUP_MODEL_ID,
-            dtype=dtype,
-            local_files_only=LOCAL_ONLY,
-        ).to(self.device)
-        self.model.eval()
+
+class DuplicateEmbedder:
+    """Extracts L2-normalized DINOv2 CLS embeddings across all available CUDA GPUs."""
+
+    def __init__(
+        self,
+        device: torch.device | None = None,
+        devices: list[torch.device] | None = None,
+    ) -> None:
+        if devices:
+            self.devices = list(devices)
+        elif device is not None:
+            self.devices = [device]
+        elif torch.cuda.is_available():
+            self.devices = [torch.device(f"cuda:{i}") for i in range(torch.cuda.device_count())]
+        else:
+            self.devices = [torch.device("cpu")]
+
+        self._replicas: list[tuple[torch.device, Any, Any]] = []
+        for dev in self.devices:
+            dtype = torch.float16 if dev.type == "cuda" else torch.float32
+            proc = AutoImageProcessor.from_pretrained(DEDUP_MODEL_ID, local_files_only=LOCAL_ONLY)
+            mdl = AutoModel.from_pretrained(
+                DEDUP_MODEL_ID,
+                dtype=dtype,
+                local_files_only=LOCAL_ONLY,
+            ).to(dev)
+            mdl.eval()
+            self._replicas.append((dev, proc, mdl))
 
     def embed_paths(
         self,
         paths: list[Path],
-        batch_size: int = 32,
+        batch_size: int = 64,
         progress_cb: Callable[[int, int], None] | None = None,
     ) -> tuple[list[Path], np.ndarray]:
-        """Compute L2-normalized embeddings for readable image paths, skipping corrupt files."""
-        valid_paths: list[Path] = []
-        embedding_chunks: list[np.ndarray] = []
+        """Compute L2-normalized embeddings for readable image paths across all GPUs."""
         total = len(paths)
+        if total == 0:
+            return [], np.empty((0, 768), dtype=np.float32)
+
+        indexed = list(enumerate(paths))
+        num_workers = min(len(self._replicas), total)
+        decode_threads = max(2, (os.cpu_count() or 4) // num_workers)
+        collected: list[tuple[int, Path, np.ndarray]] = []
+        lock = threading.Lock()
         processed = 0
 
-        for start in range(0, total, batch_size):
-            batch_paths = paths[start : start + batch_size]
-            images: list[Image.Image] = []
-            batch_valid: list[Path] = []
+        def _run_shard(replica_idx: int, shard: list[tuple[int, Path]]) -> None:
+            nonlocal processed
+            dev, processor, model = self._replicas[replica_idx]
+            with ThreadPoolExecutor(max_workers=decode_threads) as pool:
+                for start in range(0, len(shard), batch_size):
+                    batch = shard[start : start + batch_size]
+                    decoded = [d for d in pool.map(_decode_for_dedup, batch) if d is not None]
 
-            for p in batch_paths:
-                try:
-                    images.append(load_image_rgb(p))
-                    batch_valid.append(p)
-                except Exception:
-                    continue
+                    batch_rows: list[tuple[int, Path, np.ndarray]] = []
+                    if decoded:
+                        images = [d[2] for d in decoded]
+                        inputs = processor(images=images, return_tensors="pt")
+                        inputs = {k: v.to(dev, non_blocking=True) for k, v in inputs.items()}
+                        with torch.inference_mode():
+                            outputs = model(**inputs)
+                            cls_emb = outputs.last_hidden_state[:, 0].float()
+                            cls_emb = F.normalize(cls_emb, p=2, dim=-1).cpu().numpy()
+                        for (orig_idx, p, _), vec in zip(decoded, cls_emb):
+                            batch_rows.append((orig_idx, p, vec))
 
-            if images:
-                inputs = self.processor(images=images, return_tensors="pt")
-                inputs = {k: v.to(self.device) for k, v in inputs.items()}
-                with torch.inference_mode():
-                    outputs = self.model(**inputs)
-                    cls_emb = outputs.last_hidden_state[:, 0].float()
-                    cls_emb = F.normalize(cls_emb, p=2, dim=-1)
-                valid_paths.extend(batch_valid)
-                embedding_chunks.append(cls_emb.cpu().numpy())
+                    with lock:
+                        collected.extend(batch_rows)
+                        processed += len(batch)
+                        cur = processed
+                    if progress_cb is not None:
+                        progress_cb(cur, total)
 
-            processed += len(batch_paths)
-            if progress_cb is not None:
-                progress_cb(processed, total)
+        if num_workers == 1:
+            _run_shard(0, indexed)
+        else:
+            shards = [indexed[i::num_workers] for i in range(num_workers)]
+            with ThreadPoolExecutor(max_workers=num_workers) as gpu_pool:
+                futs = [gpu_pool.submit(_run_shard, i, shard) for i, shard in enumerate(shards)]
+                for f in futs:
+                    f.result()
 
-        if not embedding_chunks:
+        if not collected:
             return [], np.empty((0, 768), dtype=np.float32)
-        return valid_paths, np.vstack(embedding_chunks)
+
+        collected.sort(key=lambda row: row[0])
+        valid_paths = [row[1] for row in collected]
+        embeddings = np.vstack([row[2] for row in collected]).astype(np.float32, copy=False)
+        return valid_paths, embeddings
