@@ -215,8 +215,12 @@ async def api_image(
 
     if thumb:
         try:
-            data = await run_in_threadpool(make_thumbnail_bytes, resolved, 420)
-            return Response(content=data, media_type="image/jpeg")
+            data = await run_in_threadpool(make_thumbnail_bytes, resolved, 240)
+            return Response(
+                content=data,
+                media_type="image/jpeg",
+                headers={"Cache-Control": "private, max-age=3600"},
+            )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Cannot render thumbnail: {exc}") from exc
 

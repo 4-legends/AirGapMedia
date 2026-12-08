@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AirGapMedia — Triage, Duplicates &amp; 4K Upscaler</title>
+  <link rel="icon" href="data:," />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -76,8 +77,8 @@
         <div class="card toolbar">
           <div class="filter-chips" id="triage-filters"></div>
           <div class="actions-row">
-            <button id="select-safe-btn" class="btn btn-secondary btn-sm" type="button">Select Safe Discard</button>
-            <button id="select-plus-ss-btn" class="btn btn-secondary btn-sm" type="button">+ Screenshots &amp; Memes</button>
+            <button id="select-visible-btn" class="btn btn-secondary btn-sm" type="button">Select Visible</button>
+            <button id="select-safe-btn" class="btn btn-secondary btn-sm" type="button">Select All Safe Discard</button>
             <button id="clear-triage-sel-btn" class="btn btn-ghost btn-sm" type="button">Clear</button>
             <button id="quarantine-triage-btn" class="btn btn-danger btn-sm" type="button" disabled>
               Move Selected to _quarantine (<span id="triage-sel-count">0</span>)
@@ -89,7 +90,7 @@
           <table class="data-table">
             <thead>
               <tr>
-                <th style="width:36px"><input id="triage-check-all" type="checkbox" /></th>
+                <th style="width:36px"><input id="triage-check-all" type="checkbox" title="Select/deselect current page" /></th>
                 <th style="width:68px">Preview</th>
                 <th>File</th>
                 <th>Category</th>
@@ -100,6 +101,7 @@
             </thead>
             <tbody id="triage-tbody"></tbody>
           </table>
+          <div id="triage-pagination" class="pagination hidden"></div>
         </div>
       </div>
     </section>
@@ -136,6 +138,7 @@
           </button>
         </div>
         <div id="dup-groups" class="groups-stack"></div>
+        <div id="dup-pagination" class="pagination hidden"></div>
       </div>
     </section>
 

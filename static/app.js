@@ -1,10 +1,15 @@
 "use strict";
 
+const TRIAGE_PAGE_SIZE = 100;
+const DUP_PAGE_SIZE = 25;
+
 const state = {
   triageData: null,
   triageFilter: "all",
+  triagePage: 1,
   triageSelected: new Set(),
   dupData: null,
+  dupPage: 1,
   dupDecisions: new Map(),
   upscaleMode: "upload",
   quarantineItems: [],
@@ -129,9 +134,9 @@ $("triage-scan-btn").addEventListener("click", async () => {
     $("triage-progress").classList.add("hidden");
     state.triageData = result;
     state.triageFilter = "all";
-    state.triageSelected = new Set(
-      result.items.filter((it) => it.action === "discard").map((it) => it.path)
-    );
+    state.triagePage = 1;
+    // Start with 0 selected so hidden categories are never quarantined unintentionally.
+    state.triageSelected = new Set();
     $("q-root-input").value = result.root_dir;
     renderTriage();
   } catch (err) {
@@ -140,6 +145,57 @@ $("triage-scan-btn").addEventListener("click", async () => {
     $("triage-scan-btn").disabled = false;
   }
 });
+
+function getFilteredTriageItems() {
+  const data = state.triageData;
+  if (!data) return [];
+  return data.items.filter((it) => {
+    if (state.triageFilter === "all") return true;
+    if (state.triageFilter.startsWith("cat:")) return it.category === state.triageFilter.slice(4);
+    return it.action === state.triageFilter;
+  });
+}
+
+function recomputeTriageStats() {
+  const data = state.triageData;
+  if (!data) return;
+  const byAction = {};
+  const byCat = {};
+  let reclaimable = 0;
+  let reviewBytes = 0;
+  for (const it of data.items) {
+    byAction[it.action] = (byAction[it.action] || 0) + 1;
+    byCat[it.category] = (byCat[it.category] || 0) + 1;
+    if (it.action === "discard") reclaimable += it.size_bytes;
+    else if (it.action === "review") reviewBytes += it.size_bytes;
+  }
+  data.total_files = data.items.length;
+  data.counts_by_action = byAction;
+  data.counts_by_category = byCat;
+  data.reclaimable_bytes = reclaimable;
+  data.review_bytes = reviewBytes;
+}
+
+function renderPagination(el, page, totalPages, totalCount, pageSize, onPage) {
+  if (totalPages <= 1) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+  const start = (page - 1) * pageSize + 1;
+  const end = Math.min(page * pageSize, totalCount);
+  el.classList.remove("hidden");
+  el.innerHTML = `
+    <span>Showing ${start}&ndash;${end} of ${totalCount}</span>
+    <div class="actions-row">
+      <button class="btn btn-secondary btn-sm pg-prev" type="button" ${page <= 1 ? "disabled" : ""}>Prev</button>
+      <span>Page ${page} / ${totalPages}</span>
+      <button class="btn btn-secondary btn-sm pg-next" type="button" ${page >= totalPages ? "disabled" : ""}>Next</button>
+    </div>
+  `;
+  el.querySelector(".pg-prev").addEventListener("click", () => onPage(page - 1));
+  el.querySelector(".pg-next").addEventListener("click", () => onPage(page + 1));
+}
 
 function renderTriage() {
   const data = state.triageData;
@@ -171,20 +227,22 @@ function renderTriage() {
     btn.textContent = label;
     btn.onclick = () => {
       state.triageFilter = key;
+      state.triagePage = 1;
       renderTriage();
     };
     filtersEl.appendChild(btn);
   }
 
-  const filtered = data.items.filter((it) => {
-    if (state.triageFilter === "all") return true;
-    if (state.triageFilter.startsWith("cat:")) return it.category === state.triageFilter.slice(4);
-    return it.action === state.triageFilter;
-  });
+  const filtered = getFilteredTriageItems();
+  const totalPages = Math.max(1, Math.ceil(filtered.length / TRIAGE_PAGE_SIZE));
+  if (state.triagePage > totalPages) state.triagePage = totalPages;
+  const pageStart = (state.triagePage - 1) * TRIAGE_PAGE_SIZE;
+  const pageItems = filtered.slice(pageStart, pageStart + TRIAGE_PAGE_SIZE);
 
   const tbody = $("triage-tbody");
   tbody.innerHTML = "";
-  for (const it of filtered) {
+  const frag = document.createDocumentFragment();
+  for (const it of pageItems) {
     const tr = document.createElement("tr");
     const checked = state.triageSelected.has(it.path) ? "checked" : "";
     const previewHtml = it.is_image && it.category !== "corrupt_media"
@@ -210,8 +268,15 @@ function renderTriage() {
     });
     const img = tr.querySelector("img.thumb");
     if (img) img.addEventListener("click", () => openLightbox(it.path, it.rel_path));
-    tbody.appendChild(tr);
+    frag.appendChild(tr);
   }
+  tbody.appendChild(frag);
+
+  $("triage-check-all").checked = pageItems.length > 0 && pageItems.every((it) => state.triageSelected.has(it.path));
+  renderPagination($("triage-pagination"), state.triagePage, totalPages, filtered.length, TRIAGE_PAGE_SIZE, (p) => {
+    state.triagePage = p;
+    renderTriage();
+  });
   updateTriageSelectionCount();
 }
 
@@ -221,18 +286,16 @@ function updateTriageSelectionCount() {
   $("quarantine-triage-btn").disabled = n === 0;
 }
 
+$("select-visible-btn").addEventListener("click", () => {
+  if (!state.triageData) return;
+  for (const it of getFilteredTriageItems()) {
+    state.triageSelected.add(it.path);
+  }
+  renderTriage();
+});
 $("select-safe-btn").addEventListener("click", () => {
   if (!state.triageData) return;
   state.triageSelected = new Set(state.triageData.items.filter((i) => i.action === "discard").map((i) => i.path));
-  renderTriage();
-});
-$("select-plus-ss-btn").addEventListener("click", () => {
-  if (!state.triageData) return;
-  for (const it of state.triageData.items) {
-    if (it.action === "discard" || it.category === "screenshot" || it.category === "meme_graphic") {
-      state.triageSelected.add(it.path);
-    }
-  }
   renderTriage();
 });
 $("clear-triage-sel-btn").addEventListener("click", () => {
@@ -241,25 +304,37 @@ $("clear-triage-sel-btn").addEventListener("click", () => {
 });
 $("triage-check-all").addEventListener("change", (e) => {
   if (!state.triageData) return;
-  for (const it of state.triageData.items) {
-    if (state.triageFilter === "all" || state.triageFilter === it.action || state.triageFilter === `cat:${it.category}`) {
-      if (e.target.checked) state.triageSelected.add(it.path);
-      else state.triageSelected.delete(it.path);
-    }
+  const filtered = getFilteredTriageItems();
+  const pageStart = (state.triagePage - 1) * TRIAGE_PAGE_SIZE;
+  const pageItems = filtered.slice(pageStart, pageStart + TRIAGE_PAGE_SIZE);
+  for (const it of pageItems) {
+    if (e.target.checked) state.triageSelected.add(it.path);
+    else state.triageSelected.delete(it.path);
   }
   renderTriage();
 });
 
 $("quarantine-triage-btn").addEventListener("click", async () => {
   if (!state.triageData || state.triageSelected.size === 0) return;
-  const paths = Array.from(state.triageSelected);
+  const paths = [];
   const reasons = {};
   const categories = {};
+  const catBreakdown = {};
+  let totalBytes = 0;
   for (const it of state.triageData.items) {
     if (state.triageSelected.has(it.path)) {
+      paths.push(it.path);
       reasons[it.path] = it.reason;
       categories[it.path] = it.category;
+      catBreakdown[it.category] = (catBreakdown[it.category] || 0) + 1;
+      totalBytes += it.size_bytes;
     }
+  }
+  const summaryLines = Object.entries(catBreakdown)
+    .map(([cat, cnt]) => `• ${cat}: ${cnt}`)
+    .join("\n");
+  if (!window.confirm(`Move ${paths.length} selected files (${formatBytes(totalBytes)}) to _quarantine?\n\n${summaryLines}`)) {
+    return;
   }
   try {
     const res = await apiJson("/api/quarantine/move", {
@@ -269,7 +344,8 @@ $("quarantine-triage-btn").addEventListener("click", async () => {
     });
     const movedSet = new Set(res.moved.map((m) => m.original_path));
     state.triageData.items = state.triageData.items.filter((it) => !movedSet.has(it.path));
-    state.triageSelected.clear();
+    for (const p of movedSet) state.triageSelected.delete(p);
+    recomputeTriageStats();
     renderTriage();
     showToast(`Moved ${res.moved_count} files (${formatBytes(res.total_bytes)}) to _quarantine`);
   } catch (err) {
@@ -321,6 +397,7 @@ $("dup-recluster-btn").addEventListener("click", async () => {
 
 function loadDuplicateResult(result) {
   state.dupData = result;
+  state.dupPage = 1;
   state.dupDecisions.clear();
   for (const grp of result.clusters) {
     for (const it of grp.items) {
@@ -346,11 +423,18 @@ function renderDuplicates() {
   container.innerHTML = "";
   if (data.clusters.length === 0) {
     container.innerHTML = `<div class="card muted">No duplicate groups found at threshold ${data.threshold}.</div>`;
+    $("dup-pagination").classList.add("hidden");
     updateDupDiscardCount();
     return;
   }
 
-  for (const grp of data.clusters) {
+  const totalPages = Math.max(1, Math.ceil(data.clusters.length / DUP_PAGE_SIZE));
+  if (state.dupPage > totalPages) state.dupPage = totalPages;
+  const pageStart = (state.dupPage - 1) * DUP_PAGE_SIZE;
+  const pageGroups = data.clusters.slice(pageStart, pageStart + DUP_PAGE_SIZE);
+
+  const frag = document.createDocumentFragment();
+  for (const grp of pageGroups) {
     const card = document.createElement("div");
     card.className = "group-card";
     card.innerHTML = `
@@ -388,15 +472,24 @@ function renderDuplicates() {
         </div>
       `;
       pCard.querySelector("img").addEventListener("click", () => openLightbox(it.path, `${it.rel_path} (${it.width}×${it.height})`));
-      pCard.querySelector(".toggle-keep-btn").addEventListener("click", () => {
+      const toggleBtn = pCard.querySelector(".toggle-keep-btn");
+      toggleBtn.addEventListener("click", () => {
         const next = state.dupDecisions.get(it.path) === "keep" ? "discard" : "keep";
         state.dupDecisions.set(it.path, next);
-        renderDuplicates();
+        pCard.className = `photo-card ${next === "keep" ? "is-keep" : "is-discard"}`;
+        toggleBtn.className = `btn btn-sm toggle-keep-btn ${next === "keep" ? "btn-secondary" : "btn-danger"}`;
+        toggleBtn.textContent = next === "keep" ? "Keeping (Click to Discard)" : "Discarding (Click to Keep)";
+        updateDupDiscardCount();
       });
       grid.appendChild(pCard);
     }
-    container.appendChild(card);
+    frag.appendChild(card);
   }
+  container.appendChild(frag);
+  renderPagination($("dup-pagination"), state.dupPage, totalPages, data.clusters.length, DUP_PAGE_SIZE, (p) => {
+    state.dupPage = p;
+    renderDuplicates();
+  });
   updateDupDiscardCount();
 }
 

@@ -53,17 +53,22 @@ def probe_image(path: Path) -> tuple[int, int] | None:
         return None
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=2048)
 def _cached_thumbnail_bytes(path_str: str, mtime_ns: int, max_size: int) -> bytes:
-    img = load_image_rgb(Path(path_str))
-    img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+    with Image.open(path_str) as img:
+        # Use libjpeg subsampled decode for large JPEGs (5-10x faster thumbnails).
+        if img.format == "JPEG":
+            img.draft("RGB", (max_size * 2, max_size * 2))
+        img.load()
+        transposed = ImageOps.exif_transpose(img).convert("RGB")
+    transposed.thumbnail((max_size, max_size), Image.Resampling.BILINEAR)
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=84, optimize=True)
+    transposed.save(buf, format="JPEG", quality=80)
     return buf.getvalue()
 
 
-def make_thumbnail_bytes(path: Path, max_size: int = 420) -> bytes:
-    """Generate a JPEG thumbnail with EXIF orientation applied, cached by path and mtime."""
+def make_thumbnail_bytes(path: Path, max_size: int = 240) -> bytes:
+    """Generate a fast JPEG thumbnail with EXIF orientation applied, cached by path and mtime."""
     stat = path.stat()
     return _cached_thumbnail_bytes(str(path.resolve()), stat.st_mtime_ns, max_size)
 
