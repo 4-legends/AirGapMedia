@@ -19,6 +19,7 @@ const state = {
   quarantineCountsByCat: {},
   quarantinePage: 1,
   quarantineSelected: new Set(),
+  quarantineAllMode: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -293,7 +294,7 @@ function renderTriage() {
   }
   tbody.appendChild(frag);
 
-  $("triage-check-all").checked = pageItems.length > 0 && pageItems.every((it) => state.triageSelected.has(it.path));
+  $("triage-check-all").checked = filtered.length > 0 && filtered.every((it) => state.triageSelected.has(it.path));
   renderPagination($("triage-pagination"), state.triagePage, totalPages, filtered.length, TRIAGE_PAGE_SIZE, (p) => {
     state.triagePage = p;
     renderTriage();
@@ -305,15 +306,25 @@ function updateTriageSelectionCount() {
   const n = state.triageSelected.size;
   $("triage-sel-count").textContent = n;
   $("quarantine-triage-btn").disabled = n === 0;
+  const filtered = getFilteredTriageItems();
+  const allInView = filtered.length > 0 && filtered.every((it) => state.triageSelected.has(it.path));
+  $("select-visible-btn").textContent = allInView ? `Deselect All in View (${filtered.length})` : `Select All in View (${filtered.length})`;
+  $("triage-check-all").checked = allInView;
 }
 
-$("select-visible-btn").addEventListener("click", () => {
+function toggleTriageSelectAllInView(forceAll = null) {
   if (!state.triageData) return;
-  for (const it of getFilteredTriageItems()) {
-    state.triageSelected.add(it.path);
+  const filtered = getFilteredTriageItems();
+  const allInView = filtered.length > 0 && filtered.every((it) => state.triageSelected.has(it.path));
+  const selectAll = forceAll !== null ? forceAll : !allInView;
+  for (const it of filtered) {
+    if (selectAll) state.triageSelected.add(it.path);
+    else state.triageSelected.delete(it.path);
   }
   renderTriage();
-});
+}
+
+$("select-visible-btn").addEventListener("click", () => toggleTriageSelectAllInView());
 $("select-safe-btn").addEventListener("click", () => {
   if (!state.triageData) return;
   state.triageSelected = new Set(state.triageData.items.filter((i) => i.action === "discard").map((i) => i.path));
@@ -323,17 +334,7 @@ $("clear-triage-sel-btn").addEventListener("click", () => {
   state.triageSelected.clear();
   renderTriage();
 });
-$("triage-check-all").addEventListener("change", (e) => {
-  if (!state.triageData) return;
-  const filtered = getFilteredTriageItems();
-  const pageStart = (state.triagePage - 1) * TRIAGE_PAGE_SIZE;
-  const pageItems = filtered.slice(pageStart, pageStart + TRIAGE_PAGE_SIZE);
-  for (const it of pageItems) {
-    if (e.target.checked) state.triageSelected.add(it.path);
-    else state.triageSelected.delete(it.path);
-  }
-  renderTriage();
-});
+$("triage-check-all").addEventListener("change", (e) => toggleTriageSelectAllInView(e.target.checked));
 
 $("quarantine-triage-btn").addEventListener("click", async () => {
   if (!state.triageData || state.triageSelected.size === 0) return;
@@ -699,6 +700,7 @@ async function loadQuarantine(resetPage = true) {
   if (resetPage) {
     state.quarantinePage = 1;
     state.quarantineSelected.clear();
+    state.quarantineAllMode = false;
   }
   $("q-summary").textContent = "Loading _quarantine...";
   try {
@@ -749,7 +751,7 @@ function renderQuarantineTable() {
   const frag = document.createDocumentFragment();
   for (const item of pageItems) {
     const tr = document.createElement("tr");
-    const checked = state.quarantineSelected.has(item.id) ? "checked" : "";
+    const checked = state.quarantineAllMode || state.quarantineSelected.has(item.id) ? "checked" : "";
     tr.innerHTML = `
       <td><input type="checkbox" class="q-cb" ${checked} /></td>
       <td>${esc(item.rel_path)}</td>
@@ -759,6 +761,14 @@ function renderQuarantineTable() {
     `;
     const cb = tr.querySelector(".q-cb");
     cb.addEventListener("change", () => {
+      if (state.quarantineAllMode && !cb.checked) {
+        // Leaving "all" mode: keep the rest of this page selected, drop this row.
+        state.quarantineAllMode = false;
+        state.quarantineSelected = new Set(state.quarantineItems.map((i) => i.id));
+        state.quarantineSelected.delete(item.id);
+        renderQuarantineTable();
+        return;
+      }
       if (cb.checked) state.quarantineSelected.add(item.id);
       else state.quarantineSelected.delete(item.id);
       updateQuarantineButtons();
@@ -773,71 +783,59 @@ function renderQuarantineTable() {
   updateQuarantineButtons();
 }
 
-function updateQuarantineButtons() {
-  const pageCount = state.quarantineItems.length;
-  const viewCount = state.quarantineFilteredCount;
-  const n = state.quarantineSelected.size;
-  const pageAllSelected = pageCount > 0 && state.quarantineItems.every((i) => state.quarantineSelected.has(i.id));
-  $("q-select-all-btn").disabled = pageCount === 0;
-  $("q-select-all-btn").textContent = pageAllSelected ? "Deselect Page" : `Select Page (${pageCount})`;
-  $("q-check-all").checked = pageAllSelected;
-  $("q-restore-btn").disabled = n === 0;
-  $("q-restore-btn").textContent = `Restore Selected (${n})`;
-  $("q-restore-all-btn").disabled = viewCount === 0;
-  const viewLabel = state.quarantineCategory === "all" ? `All (${viewCount})` : `${state.quarantineCategory} (${viewCount})`;
-  $("q-restore-all-btn").textContent = `Restore ${viewLabel}`;
-  $("q-purge-btn").disabled = viewCount === 0;
-  $("q-purge-btn").textContent = n > 0 ? `Purge Selected (${n})` : `Purge ${viewLabel}`;
+function quarantineSelectionCount() {
+  return state.quarantineAllMode ? state.quarantineFilteredCount : state.quarantineSelected.size;
 }
 
-function toggleQuarantineSelectPage(forceAll = null) {
-  const pageAllSelected = state.quarantineItems.length > 0 && state.quarantineItems.every((i) => state.quarantineSelected.has(i.id));
-  const selectAll = forceAll !== null ? forceAll : !pageAllSelected;
-  for (const item of state.quarantineItems) {
-    if (selectAll) state.quarantineSelected.add(item.id);
-    else state.quarantineSelected.delete(item.id);
+function quarantineViewLabel() {
+  const n = state.quarantineFilteredCount;
+  return state.quarantineCategory === "all" ? `ALL ${n} quarantined files` : `all ${n} "${state.quarantineCategory}" files`;
+}
+
+function quarantineSelectionPayload(rootDir) {
+  if (state.quarantineAllMode) {
+    if (state.quarantineCategory === "all") return { root_dir: rootDir, restore_all: true };
+    return { root_dir: rootDir, category: state.quarantineCategory };
   }
+  return { root_dir: rootDir, entry_ids: Array.from(state.quarantineSelected) };
+}
+
+function updateQuarantineButtons() {
+  const viewCount = state.quarantineFilteredCount;
+  const n = quarantineSelectionCount();
+  $("q-select-all-btn").disabled = viewCount === 0;
+  $("q-select-all-btn").textContent = state.quarantineAllMode ? `Deselect All (${viewCount})` : `Select All (${viewCount})`;
+  $("q-check-all").checked = state.quarantineAllMode;
+  $("q-restore-btn").disabled = n === 0;
+  $("q-restore-btn").textContent = `Restore Selected (${n})`;
+  $("q-purge-btn").disabled = n === 0;
+  $("q-purge-btn").textContent = `Purge Selected (${n})`;
+}
+
+function toggleQuarantineSelectAll(forceAll = null) {
+  const selectAll = forceAll !== null ? forceAll : !state.quarantineAllMode;
+  state.quarantineAllMode = selectAll;
+  state.quarantineSelected.clear();
   renderQuarantineTable();
 }
 
-$("q-select-all-btn").addEventListener("click", () => toggleQuarantineSelectPage());
-$("q-check-all").addEventListener("change", (e) => toggleQuarantineSelectPage(e.target.checked));
+$("q-select-all-btn").addEventListener("click", () => toggleQuarantineSelectAll());
+$("q-check-all").addEventListener("change", (e) => toggleQuarantineSelectAll(e.target.checked));
 
 $("q-restore-btn").addEventListener("click", async () => {
   const rootDir = $("q-root-input").value.trim();
-  const entryIds = Array.from(state.quarantineSelected);
-  if (!rootDir || !entryIds.length) return;
-  try {
-    const res = await apiJson("/api/quarantine/restore", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ root_dir: rootDir, entry_ids: entryIds }),
-    });
-    showToast(`Restored ${res.restored_count} files`);
-    await loadQuarantine(true);
-  } catch (err) {
-    showToast(err.message, true);
-  }
-});
-
-$("q-restore-all-btn").addEventListener("click", async () => {
-  const rootDir = $("q-root-input").value.trim();
-  if (!rootDir || state.quarantineFilteredCount === 0) return;
-  const isAll = state.quarantineCategory === "all";
-  const label = isAll ? `ALL ${state.quarantineFilteredCount} quarantined files` : `all ${state.quarantineFilteredCount} "${state.quarantineCategory}" files`;
+  const n = quarantineSelectionCount();
+  if (!rootDir || n === 0) return;
+  const label = state.quarantineAllMode ? quarantineViewLabel() : `${n} selected files`;
   if (!window.confirm(`Restore ${label} back to their original paths?`)) return;
-  $("q-restore-all-btn").disabled = true;
   try {
-    const payload = isAll
-      ? { root_dir: rootDir, restore_all: true }
-      : { root_dir: rootDir, category: state.quarantineCategory };
     const res = await apiJson("/api/quarantine/restore", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(quarantineSelectionPayload(rootDir)),
     });
     showToast(`Restored ${res.restored_count} files`);
-    state.quarantineCategory = "all";
+    if (state.quarantineAllMode) state.quarantineCategory = "all";
     await loadQuarantine(true);
   } catch (err) {
     showToast(err.message, true);
@@ -846,27 +844,21 @@ $("q-restore-all-btn").addEventListener("click", async () => {
 
 $("q-purge-btn").addEventListener("click", async () => {
   const rootDir = $("q-root-input").value.trim();
-  if (!rootDir) return;
-  const hasSel = state.quarantineSelected.size > 0;
-  const isAll = state.quarantineCategory === "all";
-  const countLabel = hasSel
-    ? `${state.quarantineSelected.size} selected files`
-    : isAll
-      ? `ALL ${state.quarantineFilteredCount} quarantined files`
-      : `all ${state.quarantineFilteredCount} "${state.quarantineCategory}" files`;
-  if (!window.confirm(`Permanently delete ${countLabel}? This cannot be undone.`)) return;
+  const n = quarantineSelectionCount();
+  if (!rootDir || n === 0) return;
+  const label = state.quarantineAllMode ? quarantineViewLabel() : `${n} selected files`;
+  if (!window.confirm(`Permanently delete ${label}? This cannot be undone.`)) return;
   try {
-    const payload = hasSel
-      ? { root_dir: rootDir, entry_ids: Array.from(state.quarantineSelected), confirm: true }
-      : isAll
-        ? { root_dir: rootDir, confirm: true }
-        : { root_dir: rootDir, category: state.quarantineCategory, confirm: true };
+    const payload = quarantineSelectionPayload(rootDir);
+    delete payload.restore_all; // purge with no ids/category = purge all
+    payload.confirm = true;
     const res = await apiJson("/api/quarantine/purge", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
     showToast(`Permanently purged ${res.purged_count} files (${formatBytes(res.purged_bytes)})`);
+    if (state.quarantineAllMode) state.quarantineCategory = "all";
     await loadQuarantine(true);
   } catch (err) {
     showToast(err.message, true);

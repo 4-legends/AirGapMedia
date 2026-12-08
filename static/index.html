@@ -77,7 +77,7 @@
         <div class="card toolbar">
           <div class="filter-chips" id="triage-filters"></div>
           <div class="actions-row">
-            <button id="select-visible-btn" class="btn btn-secondary btn-sm" type="button">Select Visible</button>
+            <button id="select-visible-btn" class="btn btn-secondary btn-sm" type="button">Select All in View</button>
             <button id="select-safe-btn" class="btn btn-secondary btn-sm" type="button">Select All Safe Discard</button>
             <button id="clear-triage-sel-btn" class="btn btn-ghost btn-sm" type="button">Clear</button>
             <button id="quarantine-triage-btn" class="btn btn-danger btn-sm" type="button" disabled>
@@ -90,7 +90,7 @@
           <table class="data-table">
             <thead>
               <tr>
-                <th style="width:36px"><input id="triage-check-all" type="checkbox" title="Select/deselect current page" /></th>
+                <th style="width:36px"><input id="triage-check-all" type="checkbox" title="Select/deselect all items in current view" /></th>
                 <th style="width:68px">Preview</th>
                 <th>File</th>
                 <th>Category</th>
@@ -249,7 +249,6 @@
         <div class="actions-row">
           <button id="q-select-all-btn" class="btn btn-secondary btn-sm" type="button" disabled>Select Page</button>
           <button id="q-restore-btn" class="btn btn-primary btn-sm" type="button" disabled>Restore Selected (0)</button>
-          <button id="q-restore-all-btn" class="btn btn-primary btn-sm" type="button" disabled>Restore All in View</button>
           <button id="q-purge-btn" class="btn btn-danger btn-sm" type="button" disabled>Purge Permanently</button>
         </div>
       </div>
@@ -257,7 +256,7 @@
         <table class="data-table">
           <thead>
             <tr>
-              <th style="width:32px"><input id="q-check-all" type="checkbox" title="Select/deselect all quarantined files" /></th>
+              <th style="width:32px"><input id="q-check-all" type="checkbox" title="Select/deselect all quarantined files in current view" /></th>
               <th>Original Path</th>
               <th>Category</th>
               <th>Reason</th>
