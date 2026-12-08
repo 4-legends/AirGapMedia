@@ -13,6 +13,7 @@ const state = {
   dupDecisions: new Map(),
   upscaleMode: "upload",
   quarantineItems: [],
+  quarantinePage: 1,
   quarantineSelected: new Set(),
 };
 
@@ -677,6 +678,7 @@ async function loadQuarantine() {
   try {
     const data = await apiJson(`/api/quarantine/list?root_dir=${encodeURIComponent(rootDir)}`);
     state.quarantineItems = data.items || [];
+    state.quarantinePage = 1;
     state.quarantineSelected.clear();
     $("q-summary").textContent = `${data.count} items in _quarantine (${formatBytes(data.total_bytes)})`;
     renderQuarantineTable();
@@ -686,9 +688,16 @@ async function loadQuarantine() {
 }
 
 function renderQuarantineTable() {
+  const items = state.quarantineItems;
+  const totalPages = Math.max(1, Math.ceil(items.length / TRIAGE_PAGE_SIZE));
+  if (state.quarantinePage > totalPages) state.quarantinePage = totalPages;
+  const start = (state.quarantinePage - 1) * TRIAGE_PAGE_SIZE;
+  const pageItems = items.slice(start, start + TRIAGE_PAGE_SIZE);
+
   const tbody = $("q-tbody");
   tbody.innerHTML = "";
-  for (const item of state.quarantineItems) {
+  const frag = document.createDocumentFragment();
+  for (const item of pageItems) {
     const tr = document.createElement("tr");
     const checked = state.quarantineSelected.has(item.id) ? "checked" : "";
     tr.innerHTML = `
@@ -704,22 +713,39 @@ function renderQuarantineTable() {
       else state.quarantineSelected.delete(item.id);
       updateQuarantineButtons();
     });
-    tbody.appendChild(tr);
+    frag.appendChild(tr);
   }
+  tbody.appendChild(frag);
+  renderPagination($("q-pagination"), state.quarantinePage, totalPages, items.length, TRIAGE_PAGE_SIZE, (p) => {
+    state.quarantinePage = p;
+    renderQuarantineTable();
+  });
   updateQuarantineButtons();
 }
 
 function updateQuarantineButtons() {
+  const total = state.quarantineItems.length;
   const n = state.quarantineSelected.size;
+  const allSelected = total > 0 && n === total;
+  $("q-select-all-btn").disabled = total === 0;
+  $("q-select-all-btn").textContent = allSelected ? "Deselect All" : `Select All (${total})`;
+  $("q-check-all").checked = allSelected;
   $("q-restore-btn").disabled = n === 0;
-  $("q-purge-btn").disabled = state.quarantineItems.length === 0;
+  $("q-restore-btn").textContent = `Restore Selected (${n})`;
+  $("q-purge-btn").disabled = total === 0;
+  $("q-purge-btn").textContent = n > 0 ? `Purge Selected (${n})` : "Purge All";
 }
 
-$("q-select-all-btn").addEventListener("click", () => {
-  if (state.quarantineSelected.size === state.quarantineItems.length) state.quarantineSelected.clear();
-  else state.quarantineSelected = new Set(state.quarantineItems.map((i) => i.id));
+function toggleQuarantineSelectAll(forceAll = null) {
+  const total = state.quarantineItems.length;
+  const selectAll = forceAll !== null ? forceAll : state.quarantineSelected.size !== total;
+  if (selectAll) state.quarantineSelected = new Set(state.quarantineItems.map((i) => i.id));
+  else state.quarantineSelected.clear();
   renderQuarantineTable();
-});
+}
+
+$("q-select-all-btn").addEventListener("click", () => toggleQuarantineSelectAll());
+$("q-check-all").addEventListener("change", (e) => toggleQuarantineSelectAll(e.target.checked));
 
 $("q-restore-btn").addEventListener("click", async () => {
   const rootDir = $("q-root-input").value.trim();

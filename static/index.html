@@ -246,8 +246,8 @@
       <div class="row spread wrap" style="margin-bottom: 10px;">
         <span id="q-summary" class="muted">Enter a backup folder to inspect quarantined files.</span>
         <div class="actions-row">
-          <button id="q-select-all-btn" class="btn btn-ghost btn-sm" type="button">Select All</button>
-          <button id="q-restore-btn" class="btn btn-primary btn-sm" type="button" disabled>Restore Selected</button>
+          <button id="q-select-all-btn" class="btn btn-secondary btn-sm" type="button" disabled>Select All</button>
+          <button id="q-restore-btn" class="btn btn-primary btn-sm" type="button" disabled>Restore Selected (0)</button>
           <button id="q-purge-btn" class="btn btn-danger btn-sm" type="button" disabled>Purge Permanently</button>
         </div>
       </div>
@@ -255,7 +255,7 @@
         <table class="data-table">
           <thead>
             <tr>
-              <th style="width:32px"></th>
+              <th style="width:32px"><input id="q-check-all" type="checkbox" title="Select/deselect all quarantined files" /></th>
               <th>Original Path</th>
               <th>Category</th>
               <th>Reason</th>
@@ -265,6 +265,7 @@
           <tbody id="q-tbody"></tbody>
         </table>
       </div>
+      <div id="q-pagination" class="pagination hidden"></div>
     </div>
   </div>
 
