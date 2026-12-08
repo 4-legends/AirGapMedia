@@ -13,6 +13,10 @@ const state = {
   dupDecisions: new Map(),
   upscaleMode: "upload",
   quarantineItems: [],
+  quarantineTotal: 0,
+  quarantineFilteredCount: 0,
+  quarantineCategory: "all",
+  quarantineCountsByCat: {},
   quarantinePage: 1,
   quarantineSelected: new Set(),
 };
@@ -110,14 +114,24 @@ document.querySelectorAll(".tab").forEach((btn) => {
   });
 });
 
-// Sync folder inputs gently for convenience.
-$("triage-root").addEventListener("change", (e) => {
-  if (!$("dup-root").value) $("dup-root").value = e.target.value;
-  if (!$("q-root-input").value) $("q-root-input").value = e.target.value;
-});
-$("dup-root").addEventListener("change", (e) => {
-  if (!$("q-root-input").value) $("q-root-input").value = e.target.value;
-});
+// Remember last backup folder across server restarts / refreshes.
+function rememberRootDir(val) {
+  const clean = (val || "").trim();
+  if (!clean) return;
+  try { localStorage.setItem("airgapmedia_last_root", clean); } catch (_) {}
+  if (!$("triage-root").value) $("triage-root").value = clean;
+  if (!$("dup-root").value) $("dup-root").value = clean;
+  if (!$("q-root-input").value) $("q-root-input").value = clean;
+}
+
+try {
+  const savedRoot = localStorage.getItem("airgapmedia_last_root");
+  if (savedRoot) rememberRootDir(savedRoot);
+} catch (_) {}
+
+$("triage-root").addEventListener("change", (e) => rememberRootDir(e.target.value));
+$("dup-root").addEventListener("change", (e) => rememberRootDir(e.target.value));
+$("q-root-input").addEventListener("change", (e) => rememberRootDir(e.target.value));
 
 // --- TAB 1: BACKUP TRIAGE ---
 $("triage-scan-btn").addEventListener("click", async () => {
@@ -667,32 +681,62 @@ window.addEventListener("pointerup", () => {
 // --- QUARANTINE MODAL ---
 $("open-quarantine-btn").addEventListener("click", () => {
   $("quarantine-modal").classList.remove("hidden");
-  if ($("q-root-input").value.trim()) loadQuarantine();
+  if ($("q-root-input").value.trim()) loadQuarantine(true);
 });
 $("close-quarantine-btn").addEventListener("click", () => $("quarantine-modal").classList.add("hidden"));
-$("q-refresh-btn").addEventListener("click", loadQuarantine);
+$("q-refresh-btn").addEventListener("click", () => loadQuarantine(true));
 
-async function loadQuarantine() {
+async function loadQuarantine(resetPage = true) {
   const rootDir = $("q-root-input").value.trim();
   if (!rootDir) return showToast("Enter backup root folder", true);
-  try {
-    const data = await apiJson(`/api/quarantine/list?root_dir=${encodeURIComponent(rootDir)}`);
-    state.quarantineItems = data.items || [];
+  rememberRootDir(rootDir);
+  if (resetPage) {
     state.quarantinePage = 1;
     state.quarantineSelected.clear();
-    $("q-summary").textContent = `${data.count} items in _quarantine (${formatBytes(data.total_bytes)})`;
+  }
+  $("q-summary").textContent = "Loading _quarantine...";
+  try {
+    const params = new URLSearchParams({
+      root_dir: rootDir,
+      page: String(state.quarantinePage),
+      page_size: String(TRIAGE_PAGE_SIZE),
+    });
+    if (state.quarantineCategory && state.quarantineCategory !== "all") {
+      params.set("category", state.quarantineCategory);
+    }
+    const data = await apiJson(`/api/quarantine/list?${params.toString()}`);
+    state.quarantineItems = data.items || [];
+    state.quarantineTotal = data.total_count ?? data.count ?? 0;
+    state.quarantineFilteredCount = data.count ?? 0;
+    state.quarantineCountsByCat = data.counts_by_category || {};
+    $("q-summary").textContent = `${state.quarantineFilteredCount} items in view (${state.quarantineTotal} total in _quarantine, ${formatBytes(data.total_bytes)})`;
     renderQuarantineTable();
   } catch (err) {
+    $("q-summary").textContent = `Error: ${err.message}`;
     showToast(err.message, true);
   }
 }
 
 function renderQuarantineTable() {
-  const items = state.quarantineItems;
-  const totalPages = Math.max(1, Math.ceil(items.length / TRIAGE_PAGE_SIZE));
-  if (state.quarantinePage > totalPages) state.quarantinePage = totalPages;
-  const start = (state.quarantinePage - 1) * TRIAGE_PAGE_SIZE;
-  const pageItems = items.slice(start, start + TRIAGE_PAGE_SIZE);
+  const filtersEl = $("q-filters");
+  filtersEl.innerHTML = "";
+  const defs = [["all", `All (${state.quarantineTotal})`]];
+  for (const [cat, cnt] of Object.entries(state.quarantineCountsByCat)) {
+    defs.push([cat, `${cat} (${cnt})`]);
+  }
+  for (const [key, label] of defs) {
+    const btn = document.createElement("button");
+    btn.className = `chip ${state.quarantineCategory === key ? "active" : ""}`;
+    btn.textContent = label;
+    btn.onclick = () => {
+      state.quarantineCategory = key;
+      loadQuarantine(true);
+    };
+    filtersEl.appendChild(btn);
+  }
+
+  const pageItems = state.quarantineItems;
+  const totalPages = Math.max(1, Math.ceil(state.quarantineFilteredCount / TRIAGE_PAGE_SIZE));
 
   const tbody = $("q-tbody");
   tbody.innerHTML = "";
@@ -716,36 +760,42 @@ function renderQuarantineTable() {
     frag.appendChild(tr);
   }
   tbody.appendChild(frag);
-  renderPagination($("q-pagination"), state.quarantinePage, totalPages, items.length, TRIAGE_PAGE_SIZE, (p) => {
+  renderPagination($("q-pagination"), state.quarantinePage, totalPages, state.quarantineFilteredCount, TRIAGE_PAGE_SIZE, (p) => {
     state.quarantinePage = p;
-    renderQuarantineTable();
+    loadQuarantine(false);
   });
   updateQuarantineButtons();
 }
 
 function updateQuarantineButtons() {
-  const total = state.quarantineItems.length;
+  const pageCount = state.quarantineItems.length;
+  const viewCount = state.quarantineFilteredCount;
   const n = state.quarantineSelected.size;
-  const allSelected = total > 0 && n === total;
-  $("q-select-all-btn").disabled = total === 0;
-  $("q-select-all-btn").textContent = allSelected ? "Deselect All" : `Select All (${total})`;
-  $("q-check-all").checked = allSelected;
+  const pageAllSelected = pageCount > 0 && state.quarantineItems.every((i) => state.quarantineSelected.has(i.id));
+  $("q-select-all-btn").disabled = pageCount === 0;
+  $("q-select-all-btn").textContent = pageAllSelected ? "Deselect Page" : `Select Page (${pageCount})`;
+  $("q-check-all").checked = pageAllSelected;
   $("q-restore-btn").disabled = n === 0;
   $("q-restore-btn").textContent = `Restore Selected (${n})`;
-  $("q-purge-btn").disabled = total === 0;
-  $("q-purge-btn").textContent = n > 0 ? `Purge Selected (${n})` : "Purge All";
+  $("q-restore-all-btn").disabled = viewCount === 0;
+  const viewLabel = state.quarantineCategory === "all" ? `All (${viewCount})` : `${state.quarantineCategory} (${viewCount})`;
+  $("q-restore-all-btn").textContent = `Restore ${viewLabel}`;
+  $("q-purge-btn").disabled = viewCount === 0;
+  $("q-purge-btn").textContent = n > 0 ? `Purge Selected (${n})` : `Purge ${viewLabel}`;
 }
 
-function toggleQuarantineSelectAll(forceAll = null) {
-  const total = state.quarantineItems.length;
-  const selectAll = forceAll !== null ? forceAll : state.quarantineSelected.size !== total;
-  if (selectAll) state.quarantineSelected = new Set(state.quarantineItems.map((i) => i.id));
-  else state.quarantineSelected.clear();
+function toggleQuarantineSelectPage(forceAll = null) {
+  const pageAllSelected = state.quarantineItems.length > 0 && state.quarantineItems.every((i) => state.quarantineSelected.has(i.id));
+  const selectAll = forceAll !== null ? forceAll : !pageAllSelected;
+  for (const item of state.quarantineItems) {
+    if (selectAll) state.quarantineSelected.add(item.id);
+    else state.quarantineSelected.delete(item.id);
+  }
   renderQuarantineTable();
 }
 
-$("q-select-all-btn").addEventListener("click", () => toggleQuarantineSelectAll());
-$("q-check-all").addEventListener("change", (e) => toggleQuarantineSelectAll(e.target.checked));
+$("q-select-all-btn").addEventListener("click", () => toggleQuarantineSelectPage());
+$("q-check-all").addEventListener("change", (e) => toggleQuarantineSelectPage(e.target.checked));
 
 $("q-restore-btn").addEventListener("click", async () => {
   const rootDir = $("q-root-input").value.trim();
@@ -758,7 +808,31 @@ $("q-restore-btn").addEventListener("click", async () => {
       body: JSON.stringify({ root_dir: rootDir, entry_ids: entryIds }),
     });
     showToast(`Restored ${res.restored_count} files`);
-    await loadQuarantine();
+    await loadQuarantine(true);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+$("q-restore-all-btn").addEventListener("click", async () => {
+  const rootDir = $("q-root-input").value.trim();
+  if (!rootDir || state.quarantineFilteredCount === 0) return;
+  const isAll = state.quarantineCategory === "all";
+  const label = isAll ? `ALL ${state.quarantineFilteredCount} quarantined files` : `all ${state.quarantineFilteredCount} "${state.quarantineCategory}" files`;
+  if (!window.confirm(`Restore ${label} back to their original paths?`)) return;
+  $("q-restore-all-btn").disabled = true;
+  try {
+    const payload = isAll
+      ? { root_dir: rootDir, restore_all: true }
+      : { root_dir: rootDir, category: state.quarantineCategory };
+    const res = await apiJson("/api/quarantine/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    showToast(`Restored ${res.restored_count} files`);
+    state.quarantineCategory = "all";
+    await loadQuarantine(true);
   } catch (err) {
     showToast(err.message, true);
   }
@@ -767,17 +841,27 @@ $("q-restore-btn").addEventListener("click", async () => {
 $("q-purge-btn").addEventListener("click", async () => {
   const rootDir = $("q-root-input").value.trim();
   if (!rootDir) return;
-  const entryIds = state.quarantineSelected.size > 0 ? Array.from(state.quarantineSelected) : null;
-  const countLabel = entryIds ? `${entryIds.length} selected files` : "ALL quarantined files";
+  const hasSel = state.quarantineSelected.size > 0;
+  const isAll = state.quarantineCategory === "all";
+  const countLabel = hasSel
+    ? `${state.quarantineSelected.size} selected files`
+    : isAll
+      ? `ALL ${state.quarantineFilteredCount} quarantined files`
+      : `all ${state.quarantineFilteredCount} "${state.quarantineCategory}" files`;
   if (!window.confirm(`Permanently delete ${countLabel}? This cannot be undone.`)) return;
   try {
+    const payload = hasSel
+      ? { root_dir: rootDir, entry_ids: Array.from(state.quarantineSelected), confirm: true }
+      : isAll
+        ? { root_dir: rootDir, confirm: true }
+        : { root_dir: rootDir, category: state.quarantineCategory, confirm: true };
     const res = await apiJson("/api/quarantine/purge", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ root_dir: rootDir, entry_ids: entryIds, confirm: true }),
+      body: JSON.stringify(payload),
     });
     showToast(`Permanently purged ${res.purged_count} files (${formatBytes(res.purged_bytes)})`);
-    await loadQuarantine();
+    await loadQuarantine(true);
   } catch (err) {
     showToast(err.message, true);
   }

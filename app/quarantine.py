@@ -159,42 +159,82 @@ def move_to_quarantine(
     }
 
 
-def list_quarantine(root_dir: Path | str) -> dict[str, Any]:
-    """List quarantined items for root_dir from _quarantine/manifest.json."""
+def list_quarantine(
+    root_dir: Path | str,
+    category: str | None = None,
+    page: int | None = None,
+    page_size: int = 100,
+) -> dict[str, Any]:
+    """List quarantined items for root_dir from _quarantine/manifest.json with optional pagination."""
+    from collections import Counter
+
     root = Path(root_dir).resolve()
     qdir = _quarantine_dir(root)
     entries = _load_manifest(root)
+
+    counts_by_category = dict(Counter(item.get("category", "manual") for item in entries))
+    if category and category != "all":
+        filtered = [item for item in entries if item.get("category") == category]
+    else:
+        filtered = entries
+
+    total_bytes = sum(int(item.get("size_bytes", 0)) for item in filtered)
+    if page is not None:
+        safe_size = max(1, min(page_size, 500))
+        safe_page = max(1, page)
+        start = (safe_page - 1) * safe_size
+        slice_items = filtered[start : start + safe_size]
+    else:
+        safe_page = 1
+        safe_size = len(filtered) or 100
+        slice_items = filtered
+
     active: list[dict[str, Any]] = []
-    total_bytes = 0
-    for item in entries:
+    for item in slice_items:
         qpath = Path(item.get("quarantine_path", ""))
         item_copy = dict(item)
         item_copy["exists"] = qpath.is_file()
         active.append(item_copy)
-        if item_copy["exists"]:
-            total_bytes += int(item.get("size_bytes", 0))
+
     return {
         "root_dir": str(root),
         "quarantine_dir": str(qdir),
         "items": active,
-        "count": len(active),
+        "count": len(filtered),
+        "total_count": len(entries),
+        "counts_by_category": counts_by_category,
+        "page": safe_page,
+        "page_size": safe_size,
         "total_bytes": total_bytes,
     }
 
 
-def restore_from_quarantine(root_dir: Path | str, entry_ids: list[str]) -> dict[str, Any]:
-    """Restore selected quarantine entries back to original_path without overwriting newer files."""
+def restore_from_quarantine(
+    root_dir: Path | str,
+    entry_ids: list[str] | None = None,
+    category: str | None = None,
+    restore_all: bool = False,
+) -> dict[str, Any]:
+    """Restore matching quarantine entries back to original_path without overwriting newer files."""
     root = Path(root_dir).resolve()
     qdir = _quarantine_dir(root)
     entries = _load_manifest(root)
-    wanted = set(entry_ids)
+    wanted = set(entry_ids) if entry_ids is not None else None
 
     kept_entries: list[dict[str, Any]] = []
     restored: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
 
     for item in entries:
-        if item.get("id") not in wanted:
+        should_restore = False
+        if restore_all:
+            should_restore = True
+        elif category and category != "all":
+            should_restore = item.get("category") == category
+        elif wanted is not None:
+            should_restore = item.get("id") in wanted
+
+        if not should_restore:
             kept_entries.append(item)
             continue
 
@@ -230,8 +270,12 @@ def restore_from_quarantine(root_dir: Path | str, entry_ids: list[str]) -> dict[
     }
 
 
-def purge_quarantine(root_dir: Path | str, entry_ids: list[str] | None = None) -> dict[str, Any]:
-    """Permanently delete specified (or all when entry_ids is None) quarantined files."""
+def purge_quarantine(
+    root_dir: Path | str,
+    entry_ids: list[str] | None = None,
+    category: str | None = None,
+) -> dict[str, Any]:
+    """Permanently delete specified, category-matched, or all quarantined files."""
     root = Path(root_dir).resolve()
     qdir = _quarantine_dir(root)
     entries = _load_manifest(root)
@@ -243,7 +287,14 @@ def purge_quarantine(root_dir: Path | str, entry_ids: list[str] | None = None) -
     errors: list[dict[str, str]] = []
 
     for item in entries:
-        if wanted is not None and item.get("id") not in wanted:
+        if wanted is not None:
+            should_purge = item.get("id") in wanted
+        elif category and category != "all":
+            should_purge = item.get("category") == category
+        else:
+            should_purge = True
+
+        if not should_purge:
             kept_entries.append(item)
             continue
 

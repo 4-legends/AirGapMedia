@@ -81,12 +81,15 @@ class QuarantineMoveRequest(BaseModel):
 
 class QuarantineRestoreRequest(BaseModel):
     root_dir: str
-    entry_ids: list[str]
+    entry_ids: list[str] | None = None
+    category: str | None = None
+    restore_all: bool = False
 
 
 class QuarantinePurgeRequest(BaseModel):
     root_dir: str
     entry_ids: list[str] | None = None
+    category: str | None = None
     confirm: bool = False
 
 
@@ -262,15 +265,26 @@ async def api_quarantine_move(req: QuarantineMoveRequest) -> dict[str, Any]:
 
 
 @app.get("/api/quarantine/list")
-async def api_quarantine_list(root_dir: str = Query(...)) -> dict[str, Any]:
+async def api_quarantine_list(
+    root_dir: str = Query(...),
+    category: str | None = Query(None),
+    page: int | None = Query(None, ge=1),
+    page_size: int = Query(100, ge=1, le=500),
+) -> dict[str, Any]:
     root = _require_dir(root_dir)
-    return await run_in_threadpool(list_quarantine, root)
+    return await run_in_threadpool(list_quarantine, root, category, page, page_size)
 
 
 @app.post("/api/quarantine/restore")
 async def api_quarantine_restore(req: QuarantineRestoreRequest) -> dict[str, Any]:
     root = _require_dir(req.root_dir)
-    return await run_in_threadpool(restore_from_quarantine, root, req.entry_ids)
+    return await run_in_threadpool(
+        restore_from_quarantine,
+        root,
+        req.entry_ids,
+        req.category,
+        req.restore_all,
+    )
 
 
 @app.post("/api/quarantine/purge")
@@ -278,7 +292,7 @@ async def api_quarantine_purge(req: QuarantinePurgeRequest) -> dict[str, Any]:
     if not req.confirm:
         raise HTTPException(status_code=400, detail="Explicit confirm=true is required to permanently delete files")
     root = _require_dir(req.root_dir)
-    return await run_in_threadpool(purge_quarantine, root, req.entry_ids)
+    return await run_in_threadpool(purge_quarantine, root, req.entry_ids, req.category)
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
