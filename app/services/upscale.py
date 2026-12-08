@@ -1,0 +1,190 @@
+"""Option 3: 4K image upscaling workflows (single path, uploaded image, and batch folder)."""
+
+from __future__ import annotations
+
+import time
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from app.config import OUTPUTS_DIR, UPSCALED_DIR_NAME
+from app.media import is_image_file, iter_files, probe_image
+from app.models.manager import ModelManager, get_model_manager
+
+_FORMAT_EXT = {
+    "png": ".png",
+    "jpg": ".jpg",
+    "jpeg": ".jpg",
+    "webp": ".webp",
+}
+
+
+def _resolve_ext(output_format: str) -> str:
+    fmt = output_format.strip().lower().lstrip(".")
+    if fmt not in _FORMAT_EXT:
+        raise ValueError(f"Unsupported output format: {output_format}")
+    return _FORMAT_EXT[fmt]
+
+
+def _unique_output_path(dest: Path) -> Path:
+    if not dest.exists():
+        return dest
+    idx = 1
+    while True:
+        cand = dest.with_name(f"{dest.stem}_{idx}{dest.suffix}")
+        if not cand.exists():
+            return cand
+        idx += 1
+
+
+def upscale_single_file(
+    input_path: Path | str,
+    output_path: Path | str | None = None,
+    mode: str = "4k",
+    output_format: str = "png",
+    enhance_existing_4k: bool = True,
+    manager: ModelManager | None = None,
+) -> dict[str, Any]:
+    """Upscale one image file via RealESRGAN_x4plus without overwriting the original."""
+    src = Path(input_path).resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Input image not found: {src}")
+
+    dims = probe_image(src)
+    if dims is None:
+        raise ValueError(f"File is corrupt or not a supported image: {src}")
+    orig_w, orig_h = dims
+
+    ext = _resolve_ext(output_format)
+    suffix_tag = "4x" if mode == "4x" else "4k"
+    if output_path is None:
+        dest_dir = OUTPUTS_DIR / "upscaled_4k"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = _unique_output_path(dest_dir / f"{src.stem}_{suffix_tag}{ext}")
+    else:
+        dest = Path(output_path).resolve()
+
+    if not enhance_existing_4k and max(orig_w, orig_h) >= 3840:
+        return {
+            "input_path": str(src),
+            "output_path": None,
+            "input_width": orig_w,
+            "input_height": orig_h,
+            "output_width": orig_w,
+            "output_height": orig_h,
+            "skipped": True,
+            "reason": "Already >= 4K resolution (3840px+)",
+            "elapsed_sec": 0.0,
+        }
+
+    mgr = manager or get_model_manager()
+    mgr.unload_all(except_key="upscaler")
+    upscaler = mgr.get_upscaler()
+
+    t0 = time.perf_counter()
+    res = upscaler.upscale_image(
+        src,
+        dest,
+        mode=mode,
+        target_long_edge=3840,
+        output_format=output_format,
+    )
+    res["skipped"] = False
+    res["elapsed_sec"] = round(time.perf_counter() - t0, 2)
+    return res
+
+
+def upscale_uploaded_bytes(
+    filename: str,
+    content: bytes,
+    mode: str = "4k",
+    output_format: str = "png",
+    enhance_existing_4k: bool = True,
+    manager: ModelManager | None = None,
+) -> dict[str, Any]:
+    """Persist uploaded image bytes under OUTPUTS_DIR/uploads and return 4K upscale metadata."""
+    safe_name = Path(filename or "upload.png").name
+    uploads_dir = OUTPUTS_DIR / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    saved_input = uploads_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
+    saved_input.write_bytes(content)
+
+    if probe_image(saved_input) is None:
+        saved_input.unlink(missing_ok=True)
+        raise ValueError("Uploaded file is corrupt or not a supported image format")
+
+    return upscale_single_file(
+        saved_input,
+        mode=mode,
+        output_format=output_format,
+        enhance_existing_4k=enhance_existing_4k,
+        manager=manager,
+    )
+
+
+def upscale_folder(
+    folder_path: Path | str,
+    mode: str = "4k",
+    output_format: str = "png",
+    enhance_existing_4k: bool = False,
+    progress_cb: Callable[..., None] | None = None,
+    manager: ModelManager | None = None,
+) -> dict[str, Any]:
+    """Batch upscale all images inside folder_path into <folder_path>/_upscaled_4k/."""
+    root = Path(folder_path).resolve()
+    if not root.is_dir():
+        raise ValueError(f"Directory does not exist: {root}")
+
+    ext = _resolve_ext(output_format)
+    out_root = root / UPSCALED_DIR_NAME
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    image_files = [p for p in iter_files(root, skip_junk_dirs=True) if is_image_file(p)]
+    total = len(image_files)
+    if progress_cb is not None:
+        progress_cb(stage="Upscaling images to 4K", current=0, total=total)
+
+    mgr = manager or get_model_manager()
+    results: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    skipped_count = 0
+    upscaled_count = 0
+    t0 = time.perf_counter()
+
+    for idx, src in enumerate(image_files, start=1):
+        rel = src.relative_to(root)
+        dest = (out_root / rel).with_suffix(ext)
+        if dest.resolve() == src.resolve():
+            dest = dest.with_name(f"{dest.stem}_4k{dest.suffix}")
+        try:
+            res = upscale_single_file(
+                src,
+                output_path=dest,
+                mode=mode,
+                output_format=output_format,
+                enhance_existing_4k=enhance_existing_4k,
+                manager=mgr,
+            )
+            results.append(res)
+            if res.get("skipped"):
+                skipped_count += 1
+            else:
+                upscaled_count += 1
+        except Exception as exc:
+            errors.append({"path": str(src), "error": str(exc)})
+
+        if progress_cb is not None:
+            progress_cb(stage="Upscaling images to 4K", current=idx, total=total)
+
+    return {
+        "folder_path": str(root),
+        "output_dir": str(out_root),
+        "total_images": total,
+        "upscaled_count": upscaled_count,
+        "skipped_count": skipped_count,
+        "error_count": len(errors),
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "results": results,
+        "errors": errors,
+    }

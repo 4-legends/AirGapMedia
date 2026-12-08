@@ -1,0 +1,280 @@
+"""FastAPI application and local API endpoints for triage, duplicates, 4K upscaling, and quarantine."""
+
+from __future__ import annotations
+
+import io
+import threading
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from app.config import OUTPUTS_DIR, STATIC_DIR
+from app.media import is_path_within, load_image_rgb, make_thumbnail_bytes
+from app.models.manager import get_model_manager
+from app.quarantine import (
+    list_quarantine,
+    move_to_quarantine,
+    purge_quarantine,
+    restore_from_quarantine,
+)
+from app.services.duplicates import recluster_cached, scan_duplicates
+from app.services.jobs import get_job_store
+from app.services.triage import scan_backup
+from app.services.upscale import upscale_folder, upscale_single_file, upscale_uploaded_bytes
+
+OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title="Local On-Prem Media Suite", version="0.1.0")
+
+_ROOTS_LOCK = threading.Lock()
+_ALLOWED_ROOTS: set[Path] = {OUTPUTS_DIR.resolve()}
+
+
+def register_allowed_root(path: Path) -> Path:
+    resolved = path.resolve()
+    with _ROOTS_LOCK:
+        _ALLOWED_ROOTS.add(resolved)
+    return resolved
+
+
+def get_allowed_roots() -> list[Path]:
+    with _ROOTS_LOCK:
+        return list(_ALLOWED_ROOTS)
+
+
+def _require_dir(raw_path: str) -> Path:
+    p = Path(raw_path).expanduser()
+    if not p.is_dir():
+        raise HTTPException(status_code=400, detail=f"Directory does not exist: {raw_path}")
+    return register_allowed_root(p)
+
+
+class TriageScanRequest(BaseModel):
+    root_dir: str
+    run_ai_vision: bool = True
+
+
+class DuplicateScanRequest(BaseModel):
+    root_dir: str
+    threshold: float = Field(default=0.88, ge=0.50, le=0.995)
+
+
+class UpscalePathRequest(BaseModel):
+    path: str
+    mode: str = Field(default="4k", pattern="^(4k|4x)$")
+    output_format: str = Field(default="png", pattern="^(png|jpg|jpeg|webp)$")
+    enhance_existing_4k: bool = False
+
+
+class QuarantineMoveRequest(BaseModel):
+    root_dir: str
+    paths: list[str]
+    reasons: dict[str, str] | list[str] | None = None
+    categories: dict[str, str] | list[str] | None = None
+
+
+class QuarantineRestoreRequest(BaseModel):
+    root_dir: str
+    entry_ids: list[str]
+
+
+class QuarantinePurgeRequest(BaseModel):
+    root_dir: str
+    entry_ids: list[str] | None = None
+    confirm: bool = False
+
+
+@app.get("/")
+async def index() -> FileResponse:
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/api/status")
+async def api_status() -> dict[str, Any]:
+    return get_model_manager().get_system_status()
+
+
+@app.get("/api/jobs/{job_id}")
+async def api_job_status(job_id: str) -> dict[str, Any]:
+    job = get_job_store().get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Unknown job_id: {job_id}")
+    return job
+
+
+@app.post("/api/triage/scan")
+async def api_triage_scan(req: TriageScanRequest) -> dict[str, Any]:
+    root = _require_dir(req.root_dir)
+    job = get_job_store().run_in_background(
+        "triage",
+        lambda cb: scan_backup(root, run_ai_vision=req.run_ai_vision, progress_cb=cb),
+    )
+    return job
+
+
+@app.post("/api/duplicates/scan")
+async def api_duplicates_scan(req: DuplicateScanRequest) -> dict[str, Any]:
+    root = _require_dir(req.root_dir)
+    job = get_job_store().run_in_background(
+        "duplicates",
+        lambda cb: scan_duplicates(root, threshold=req.threshold, progress_cb=cb),
+    )
+    return job
+
+
+@app.post("/api/duplicates/recluster")
+async def api_duplicates_recluster(req: DuplicateScanRequest) -> dict[str, Any]:
+    root = _require_dir(req.root_dir)
+    try:
+        return await run_in_threadpool(recluster_cached, root, req.threshold)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/upscale/upload")
+async def api_upscale_upload(
+    file: UploadFile = File(...),
+    mode: str = Form("4k"),
+    output_format: str = Form("png"),
+    enhance_existing_4k: bool = Form(True),
+) -> dict[str, Any]:
+    if mode not in {"4k", "4x"}:
+        raise HTTPException(status_code=400, detail="mode must be '4k' or '4x'")
+    if output_format.lower() not in {"png", "jpg", "jpeg", "webp"}:
+        raise HTTPException(status_code=400, detail="output_format must be png, jpg, jpeg, or webp")
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    try:
+        result = await run_in_threadpool(
+            upscale_uploaded_bytes,
+            file.filename or "upload.png",
+            content,
+            mode,
+            output_format,
+            enhance_existing_4k,
+        )
+        return {"mode": "single", "result": result}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/upscale/path")
+async def api_upscale_path(req: UpscalePathRequest) -> dict[str, Any]:
+    target = Path(req.path).expanduser()
+    if target.is_dir():
+        root = register_allowed_root(target)
+        job = get_job_store().run_in_background(
+            "upscale_batch",
+            lambda cb: upscale_folder(
+                root,
+                mode=req.mode,
+                output_format=req.output_format,
+                enhance_existing_4k=req.enhance_existing_4k,
+                progress_cb=cb,
+            ),
+        )
+        return {"mode": "batch", **job}
+
+    if target.is_file():
+        resolved = target.resolve()
+        register_allowed_root(resolved.parent)
+        try:
+            res = await run_in_threadpool(
+                upscale_single_file,
+                resolved,
+                None,
+                req.mode,
+                req.output_format,
+                req.enhance_existing_4k,
+            )
+            return {"mode": "single", "result": res}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    raise HTTPException(status_code=400, detail=f"Path does not exist: {req.path}")
+
+
+@app.get("/api/image")
+async def api_image(
+    path: str = Query(...),
+    thumb: int = Query(1),
+) -> Response:
+    target = Path(path).expanduser()
+    if not is_path_within(target, get_allowed_roots()):
+        raise HTTPException(status_code=403, detail="Access denied: path is outside allowed roots")
+    resolved = target.resolve()
+    if not resolved.is_file():
+        raise HTTPException(status_code=404, detail="Image not found")
+
+    if thumb:
+        try:
+            data = await run_in_threadpool(make_thumbnail_bytes, resolved, 420)
+            return Response(content=data, media_type="image/jpeg")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Cannot render thumbnail: {exc}") from exc
+
+    # Convert HEIC/HEIF/TIFF/BMP to browser-compatible JPEG for full-resolution preview.
+    if resolved.suffix.lower() in {".heic", ".heif", ".tif", ".tiff", ".bmp"}:
+        def _render_jpeg() -> bytes:
+            img = load_image_rgb(resolved)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=92)
+            return buf.getvalue()
+
+        data = await run_in_threadpool(_render_jpeg)
+        return Response(content=data, media_type="image/jpeg")
+
+    return FileResponse(resolved)
+
+
+@app.get("/api/download")
+async def api_download(path: str = Query(...)) -> FileResponse:
+    target = Path(path).expanduser()
+    if not is_path_within(target, get_allowed_roots()):
+        raise HTTPException(status_code=403, detail="Access denied: path is outside allowed roots")
+    resolved = target.resolve()
+    if not resolved.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(resolved, filename=resolved.name)
+
+
+@app.post("/api/quarantine/move")
+async def api_quarantine_move(req: QuarantineMoveRequest) -> dict[str, Any]:
+    root = _require_dir(req.root_dir)
+    return await run_in_threadpool(
+        move_to_quarantine,
+        root,
+        req.paths,
+        req.reasons,
+        req.categories,
+    )
+
+
+@app.get("/api/quarantine/list")
+async def api_quarantine_list(root_dir: str = Query(...)) -> dict[str, Any]:
+    root = _require_dir(root_dir)
+    return await run_in_threadpool(list_quarantine, root)
+
+
+@app.post("/api/quarantine/restore")
+async def api_quarantine_restore(req: QuarantineRestoreRequest) -> dict[str, Any]:
+    root = _require_dir(req.root_dir)
+    return await run_in_threadpool(restore_from_quarantine, root, req.entry_ids)
+
+
+@app.post("/api/quarantine/purge")
+async def api_quarantine_purge(req: QuarantinePurgeRequest) -> dict[str, Any]:
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirm=true is required to permanently delete files")
+    root = _require_dir(req.root_dir)
+    return await run_in_threadpool(purge_quarantine, root, req.entry_ids)
+
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

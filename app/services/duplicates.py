@@ -1,0 +1,224 @@
+"""Option 2: Duplicate & near-duplicate photo clustering and AI quality/aesthetic best-photo picker."""
+
+from __future__ import annotations
+
+import hashlib
+import threading
+from collections import defaultdict
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from app.media import is_image_file, iter_files, probe_image
+from app.models.dedup_model import cluster_embeddings
+from app.models.manager import ModelManager, get_model_manager
+from app.models.quality_model import rank_duplicate_group
+
+_CACHE_LOCK = threading.Lock()
+_EMBEDDING_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _merge_exact_and_visual_clusters(
+    embeddings: np.ndarray,
+    hashes: list[str],
+    threshold: float,
+) -> list[list[tuple[int, float]]]:
+    """Ensure identical-byte photos always cluster together alongside DINOv2 visual clusters."""
+    visual_clusters = cluster_embeddings(embeddings, threshold=threshold)
+    clustered = {idx for group in visual_clusters for idx, _ in group}
+
+    by_hash: dict[str, list[int]] = defaultdict(list)
+    for idx, digest in enumerate(hashes):
+        if idx not in clustered:
+            by_hash[digest].append(idx)
+
+    exact_clusters: list[list[tuple[int, float]]] = []
+    for indices in by_hash.values():
+        if len(indices) >= 2:
+            exact_clusters.append([(i, 1.0) for i in indices])
+
+    return exact_clusters + visual_clusters
+
+
+def _score_and_rank_clusters(
+    cache_entry: dict[str, Any],
+    threshold: float,
+    manager: ModelManager,
+    progress_cb: Callable[..., None] | None = None,
+) -> dict[str, Any]:
+    paths: list[Path] = cache_entry["paths"]
+    dims: list[tuple[int, int]] = cache_entry["dims"]
+    sizes: list[int] = cache_entry["sizes"]
+    hashes: list[str] = cache_entry["hashes"]
+    embeddings: np.ndarray = cache_entry["embeddings"]
+    cached_scores: dict[Path, dict[str, Any]] = cache_entry["scores"]
+
+    raw_clusters = _merge_exact_and_visual_clusters(embeddings, hashes, threshold=threshold)
+    needed_indices = sorted({idx for group in raw_clusters for idx, _ in group if paths[idx] not in cached_scores})
+
+    if needed_indices:
+        manager.unload_all(except_key="quality")
+        scorer = manager.get_quality_scorer()
+        total = len(needed_indices)
+        for pos, idx in enumerate(needed_indices, start=1):
+            p = paths[idx]
+            try:
+                cached_scores[p] = scorer.score_path(p)
+            except Exception:
+                w, h = dims[idx]
+                cached_scores[p] = {
+                    "musiq_tech": 0.0,
+                    "musiq_ava": 1.0,
+                    "sharpness": 0.0,
+                    "mean_luma": 0.0,
+                    "std_luma": 0.0,
+                    "exposure_score": 0.0,
+                    "width": w,
+                    "height": h,
+                }
+            if progress_cb is not None and (pos % 4 == 0 or pos == total):
+                progress_cb(stage="Scoring duplicate photos (MUSIQ + AVA)", current=pos, total=total)
+
+    root = Path(cache_entry["root_dir"])
+    clusters: list[dict[str, Any]] = []
+    duplicate_image_count = 0
+    reclaimable_bytes = 0
+
+    for group_idx, member_pairs in enumerate(raw_clusters, start=1):
+        anchor_hash = hashes[member_pairs[0][0]]
+        group_items: list[dict[str, Any]] = []
+        for idx, sim in member_pairs:
+            p = paths[idx]
+            w, h = dims[idx]
+            q = cached_scores[p]
+            group_items.append({
+                "path": str(p),
+                "rel_path": p.relative_to(root).as_posix(),
+                "name": p.name,
+                "size_bytes": sizes[idx],
+                "width": w,
+                "height": h,
+                "similarity": round(sim, 4),
+                "is_exact_match": hashes[idx] == anchor_hash and idx != member_pairs[0][0],
+                "musiq_tech": q["musiq_tech"],
+                "musiq_ava": q["musiq_ava"],
+                "sharpness": q["sharpness"],
+                "exposure_score": q["exposure_score"],
+            })
+
+        ranked = rank_duplicate_group(group_items)
+        duplicate_image_count += len(ranked)
+        reclaimable_bytes += sum(it["size_bytes"] for it in ranked if not it["recommended_keep"])
+        avg_sim = sum(it["similarity"] for it in ranked) / len(ranked)
+        clusters.append({
+            "cluster_id": f"group_{group_idx}",
+            "count": len(ranked),
+            "avg_similarity": round(avg_sim, 4),
+            "reclaimable_bytes": sum(it["size_bytes"] for it in ranked if not it["recommended_keep"]),
+            "items": ranked,
+        })
+
+    clusters.sort(key=lambda c: (-c["reclaimable_bytes"], -c["count"], c["cluster_id"]))
+
+    return {
+        "root_dir": cache_entry["root_dir"],
+        "total_images": len(paths),
+        "cluster_count": len(clusters),
+        "duplicate_image_count": duplicate_image_count,
+        "reclaimable_bytes": reclaimable_bytes,
+        "threshold": threshold,
+        "clusters": clusters,
+    }
+
+
+def scan_duplicates(
+    root_dir: Path | str,
+    threshold: float = 0.88,
+    progress_cb: Callable[..., None] | None = None,
+    manager: ModelManager | None = None,
+) -> dict[str, Any]:
+    """Embed images with DINOv2, cluster duplicates, and rank each group with MUSIQ + MUSIQ-AVA."""
+    root = Path(root_dir).resolve()
+    if not root.is_dir():
+        raise ValueError(f"Directory does not exist: {root}")
+
+    mgr = manager or get_model_manager()
+    if progress_cb is not None:
+        progress_cb(stage="Collecting images", current=0, total=0)
+
+    all_images = [p for p in iter_files(root, skip_junk_dirs=True) if is_image_file(p)]
+    readable_paths: list[Path] = []
+    dims_map: dict[Path, tuple[int, int]] = {}
+    for p in all_images:
+        dims = probe_image(p)
+        if dims is not None:
+            readable_paths.append(p)
+            dims_map[p] = dims
+
+    if len(readable_paths) < 2:
+        entry = {
+            "root_dir": str(root),
+            "paths": readable_paths,
+            "dims": [dims_map[p] for p in readable_paths],
+            "sizes": [p.stat().st_size for p in readable_paths],
+            "hashes": [_sha256_file(p) for p in readable_paths],
+            "embeddings": np.empty((len(readable_paths), 768), dtype=np.float32),
+            "scores": {},
+        }
+        with _CACHE_LOCK:
+            _EMBEDDING_CACHE[str(root)] = entry
+        return _score_and_rank_clusters(entry, threshold=threshold, manager=mgr, progress_cb=progress_cb)
+
+    mgr.unload_all(except_key="dedup")
+    embedder = mgr.get_dedup_embedder()
+    if progress_cb is not None:
+        progress_cb(stage="Extracting DINOv2 embeddings", current=0, total=len(readable_paths))
+
+    valid_paths, embeddings = embedder.embed_paths(
+        readable_paths,
+        batch_size=32,
+        progress_cb=(
+            (lambda done, tot: progress_cb(stage="Extracting DINOv2 embeddings", current=done, total=tot))
+            if progress_cb is not None
+            else None
+        ),
+    )
+
+    entry = {
+        "root_dir": str(root),
+        "paths": valid_paths,
+        "dims": [dims_map[p] for p in valid_paths],
+        "sizes": [p.stat().st_size for p in valid_paths],
+        "hashes": [_sha256_file(p) for p in valid_paths],
+        "embeddings": embeddings,
+        "scores": {},
+    }
+    with _CACHE_LOCK:
+        _EMBEDDING_CACHE[str(root)] = entry
+
+    return _score_and_rank_clusters(entry, threshold=threshold, manager=mgr, progress_cb=progress_cb)
+
+
+def recluster_cached(
+    root_dir: Path | str,
+    threshold: float = 0.88,
+    manager: ModelManager | None = None,
+) -> dict[str, Any]:
+    """Re-cluster already-embedded images at a new similarity threshold without re-running DINOv2."""
+    root_key = str(Path(root_dir).resolve())
+    with _CACHE_LOCK:
+        entry = _EMBEDDING_CACHE.get(root_key)
+    if entry is None:
+        raise KeyError(f"No cached embeddings found for {root_key}. Run a duplicate scan first.")
+    mgr = manager or get_model_manager()
+    return _score_and_rank_clusters(entry, threshold=threshold, manager=mgr)

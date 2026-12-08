@@ -1,0 +1,286 @@
+"""Option 1: Phone backup triage service (junk rules, exact SHA-256 dedup, SigLIP2 vision)."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections import Counter, defaultdict
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from app.config import (
+    INSTALLER_EXTENSIONS,
+    JUNK_DIR_NAMES,
+    JUNK_EXTENSIONS,
+    JUNK_FILE_NAMES,
+)
+from app.media import is_image_file, iter_files, probe_image
+from app.models.manager import ModelManager, get_model_manager
+
+_COPY_NAME_RE = re.compile(r"(?:\(\d+\)|copy|duplicate|_\d+)$", re.IGNORECASE)
+
+_ACTION_ORDER = {"discard": 0, "review": 1, "keep": 2}
+
+
+def _hash_file(path: Path, partial: bool = False) -> str:
+    h = hashlib.sha256()
+    size = path.stat().st_size
+    with path.open("rb") as f:
+        if partial and size > 131072:
+            h.update(f.read(65536))
+            f.seek(size - 65536)
+            h.update(f.read(65536))
+        else:
+            while chunk := f.read(1024 * 1024):
+                h.update(chunk)
+    return h.hexdigest()
+
+
+def _keeper_sort_key(path: Path, root: Path) -> tuple[int, int, int, float, str]:
+    rel = path.relative_to(root).as_posix()
+    has_copy_marker = 1 if _COPY_NAME_RE.search(path.stem) else 0
+    return (
+        has_copy_marker,
+        len(path.relative_to(root).parts),
+        len(rel),
+        path.stat().st_mtime,
+        rel,
+    )
+
+
+def _classify_deterministic(path: Path, root: Path, size_bytes: int) -> tuple[str, str, str] | None:
+    """Return (category, action, reason) for deterministic junk/installer/corrupt files, else None."""
+    rel_parts = [p.lower() for p in path.relative_to(root).parts[:-1]]
+    name_low = path.name.lower()
+    suffix_low = path.suffix.lower()
+
+    if size_bytes == 0:
+        return ("empty_zero_byte", "discard", "Empty 0-byte file")
+
+    if any(part in JUNK_DIR_NAMES or part.startswith(".trashed-") for part in rel_parts):
+        return ("system_junk", "discard", "Located inside phone thumbnail/trash directory")
+
+    if name_low in JUNK_FILE_NAMES or name_low.startswith(".trashed-") or name_low.startswith("._"):
+        return ("system_junk", "discard", "OS or phone cache/metadata junk file")
+
+    if suffix_low in JUNK_EXTENSIONS:
+        return ("temp_cache", "discard", f"Temporary or partial cache file ({suffix_low})")
+
+    if suffix_low in INSTALLER_EXTENSIONS:
+        return ("app_installer", "review", f"Mobile app installer package ({suffix_low})")
+
+    return None
+
+
+def scan_backup(
+    root_dir: Path | str,
+    run_ai_vision: bool = True,
+    progress_cb: Callable[..., None] | None = None,
+    manager: ModelManager | None = None,
+) -> dict[str, Any]:
+    """Scan a phone backup folder and categorize files into keep / review / discard."""
+    root = Path(root_dir).resolve()
+    if not root.is_dir():
+        raise ValueError(f"Directory does not exist: {root}")
+
+    def _report(stage: str, current: int = 0, total: int = 0) -> None:
+        if progress_cb is not None:
+            progress_cb(stage=stage, current=current, total=total)
+
+    _report("Walking backup directory", 0, 0)
+    all_files = iter_files(root, skip_junk_dirs=False)
+    total_files = len(all_files)
+
+    items: list[dict[str, Any]] = []
+    candidates_for_dedup: list[Path] = []
+    sizes_by_path: dict[Path, int] = {}
+    dims_by_path: dict[Path, tuple[int, int]] = {}
+    total_bytes = 0
+
+    for idx, fpath in enumerate(all_files, start=1):
+        stat = fpath.stat()
+        size_bytes = stat.st_size
+        sizes_by_path[fpath] = size_bytes
+        total_bytes += size_bytes
+
+        det = _classify_deterministic(fpath, root, size_bytes)
+        if det is not None:
+            cat, action, reason = det
+            items.append(_make_item(fpath, root, size_bytes, cat, action, reason, 1.0))
+            continue
+
+        if is_image_file(fpath):
+            dims = probe_image(fpath)
+            if dims is None:
+                items.append(
+                    _make_item(fpath, root, size_bytes, "corrupt_media", "discard", "Corrupt or unreadable image file", 1.0)
+                )
+                continue
+            dims_by_path[fpath] = dims
+
+        candidates_for_dedup.append(fpath)
+        if idx % 200 == 0 or idx == total_files:
+            _report("Checking file integrity", idx, total_files)
+
+    # Pass 2: Size + partial/full SHA-256 exact duplicate detection across all remaining files.
+    _report("Detecting exact duplicate files", 0, len(candidates_for_dedup))
+    by_size: dict[int, list[Path]] = defaultdict(list)
+    for fpath in candidates_for_dedup:
+        by_size[sizes_by_path[fpath]].append(fpath)
+
+    keepers: list[Path] = []
+    for size_val, group in by_size.items():
+        if len(group) == 1:
+            keepers.append(group[0])
+            continue
+
+        by_partial: dict[str, list[Path]] = defaultdict(list)
+        for p in group:
+            by_partial[_hash_file(p, partial=True)].append(p)
+
+        for p_group in by_partial.values():
+            if len(p_group) == 1:
+                keepers.append(p_group[0])
+                continue
+
+            by_full: dict[str, list[Path]] = defaultdict(list)
+            for p in p_group:
+                by_full[_hash_file(p, partial=False)].append(p)
+
+            for dup_group in by_full.values():
+                ordered = sorted(dup_group, key=lambda p: _keeper_sort_key(p, root))
+                keeper = ordered[0]
+                keepers.append(keeper)
+                keeper_rel = keeper.relative_to(root).as_posix()
+                for redundant in ordered[1:]:
+                    items.append(
+                        _make_item(
+                            redundant,
+                            root,
+                            sizes_by_path[redundant],
+                            "exact_duplicate",
+                            "discard",
+                            f"Exact duplicate of {keeper_rel}",
+                            1.0,
+                            dims=dims_by_path.get(redundant),
+                        )
+                    )
+
+    # Pass 3: Dedicated SigLIP2 + OpenCV diagnostics on valid non-duplicate images.
+    valid_images = [p for p in keepers if p in dims_by_path]
+    other_files = [p for p in keepers if p not in dims_by_path]
+
+    for p in other_files:
+        items.append(_make_item(p, root, sizes_by_path[p], "other_media", "keep", "Non-junk media or document file", 1.0))
+
+    if valid_images and run_ai_vision:
+        mgr = manager or get_model_manager()
+        mgr.unload_all(except_key="triage")
+        classifier = mgr.get_triage_classifier()
+        _report("Running SigLIP2 AI vision triage", 0, len(valid_images))
+        vision_results = classifier.classify_paths(
+            valid_images,
+            batch_size=16,
+            progress_cb=lambda done, tot: _report("Running SigLIP2 AI vision triage", done, tot),
+        )
+        for p in valid_images:
+            res = vision_results.get(p)
+            if res is None:
+                items.append(
+                    _make_item(p, root, sizes_by_path[p], "corrupt_media", "discard", "Unreadable image during decode", 1.0)
+                )
+                continue
+            cat, action, reason = _decide_vision_triage(res)
+            items.append(
+                _make_item(
+                    p,
+                    root,
+                    sizes_by_path[p],
+                    cat,
+                    action,
+                    reason,
+                    float(res["confidence"]),
+                    dims=dims_by_path.get(p),
+                    diagnostics=res["diagnostics"],
+                )
+            )
+    else:
+        for p in valid_images:
+            items.append(
+                _make_item(
+                    p,
+                    root,
+                    sizes_by_path[p],
+                    "personal_photo",
+                    "keep",
+                    "Valid image (AI vision triage skipped)",
+                    1.0,
+                    dims=dims_by_path.get(p),
+                )
+            )
+
+    items.sort(key=lambda it: (_ACTION_ORDER.get(it["action"], 9), -it["size_bytes"], it["rel_path"]))
+
+    counts_by_category = dict(Counter(it["category"] for it in items))
+    counts_by_action = dict(Counter(it["action"] for it in items))
+    reclaimable_bytes = sum(it["size_bytes"] for it in items if it["action"] == "discard")
+    review_bytes = sum(it["size_bytes"] for it in items if it["action"] == "review")
+
+    return {
+        "root_dir": str(root),
+        "total_files": total_files,
+        "total_bytes": total_bytes,
+        "reclaimable_bytes": reclaimable_bytes,
+        "review_bytes": review_bytes,
+        "counts_by_category": counts_by_category,
+        "counts_by_action": counts_by_action,
+        "items": items,
+    }
+
+
+def _decide_vision_triage(res: dict[str, Any]) -> tuple[str, str, str]:
+    diag = res["diagnostics"]
+    cat = res["category"]
+    if diag["is_blank"]:
+        return ("accidental_blank", "discard", f"Blank or uniform frame (luma std {diag['std_luma']})")
+    if diag["is_dark"]:
+        return ("accidental_blank", "discard", f"Dark pocket shot (mean luma {diag['mean_luma']})")
+    if diag["is_severe_blur"]:
+        return ("accidental_blank", "discard", f"Severely blurred shot (sharpness {diag['sharpness']})")
+    if cat == "accidental_blank":
+        return ("accidental_blank", "discard", "SigLIP2 flagged accidental or unusable photo")
+    if cat == "screenshot":
+        return ("screenshot", "review", "Phone screenshot detected by SigLIP2")
+    if cat == "meme_graphic":
+        return ("meme_graphic", "review", "Meme or forwarded graphic detected by SigLIP2")
+    if cat == "document_receipt":
+        return ("document_receipt", "keep", "Protected document or receipt detected by SigLIP2")
+    return ("personal_photo", "keep", "Personal photograph detected by SigLIP2")
+
+
+def _make_item(
+    path: Path,
+    root: Path,
+    size_bytes: int,
+    category: str,
+    action: str,
+    reason: str,
+    confidence: float,
+    dims: tuple[int, int] | None = None,
+    diagnostics: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "path": str(path),
+        "rel_path": path.relative_to(root).as_posix(),
+        "name": path.name,
+        "size_bytes": size_bytes,
+        "is_image": is_image_file(path),
+        "width": dims[0] if dims else None,
+        "height": dims[1] if dims else None,
+        "category": category,
+        "action": action,
+        "reason": reason,
+        "confidence": round(confidence, 3),
+        "diagnostics": diagnostics,
+    }

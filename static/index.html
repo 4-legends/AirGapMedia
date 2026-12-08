@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>On-Prem Media Suite — Triage, Duplicates &amp; 4K Upscaler</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <rect x="3" y="3" width="18" height="18" rx="4" />
+        <circle cx="8.5" cy="8.5" r="1.5" />
+        <path d="M21 15l-5-5L5 21" />
+      </svg>
+      <div>
+        <h1>On-Prem Media Suite</h1>
+        <p class="subtitle">100% Local AI &middot; Zero Outbound Data</p>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <div id="status-badge" class="status-pill" title="Checking local GPU and models...">
+        <span class="dot"></span>
+        <span id="status-text">Checking GPU...</span>
+      </div>
+      <button id="open-quarantine-btn" class="btn btn-secondary" type="button">
+        _quarantine Manager
+      </button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="triage" type="button">
+      1. Backup Triage
+      <span class="tab-sub">Junk &amp; Redundant Files</span>
+    </button>
+    <button class="tab" data-tab="duplicates" type="button">
+      2. Duplicate Picker
+      <span class="tab-sub">Best Photo Selection</span>
+    </button>
+    <button class="tab" data-tab="upscaler" type="button">
+      3. 4K Upscaler
+      <span class="tab-sub">Real-ESRGAN x4plus</span>
+    </button>
+  </nav>
+
+  <main class="container">
+    <!-- TAB 1: BACKUP TRIAGE -->
+    <section id="tab-triage" class="panel active">
+      <div class="card control-card">
+        <div class="row wrap">
+          <div class="field grow">
+            <label for="triage-root">Phone Backup Folder Path</label>
+            <input id="triage-root" type="text" placeholder="/path/to/phone-backup" />
+          </div>
+          <label class="checkbox-field">
+            <input id="triage-ai-vision" type="checkbox" checked />
+            <span>Run SigLIP2 AI Vision Triage</span>
+          </label>
+          <button id="triage-scan-btn" class="btn btn-primary" type="button">Scan Backup</button>
+        </div>
+        <div id="triage-progress" class="progress-wrap hidden">
+          <div class="progress-meta">
+            <span id="triage-stage">Scanning...</span>
+            <span id="triage-count"></span>
+          </div>
+          <div class="progress-bar"><div id="triage-bar" class="progress-fill"></div></div>
+        </div>
+      </div>
+
+      <div id="triage-results" class="hidden">
+        <div class="stats-grid" id="triage-stats"></div>
+
+        <div class="card toolbar">
+          <div class="filter-chips" id="triage-filters"></div>
+          <div class="actions-row">
+            <button id="select-safe-btn" class="btn btn-secondary btn-sm" type="button">Select Safe Discard</button>
+            <button id="select-plus-ss-btn" class="btn btn-secondary btn-sm" type="button">+ Screenshots &amp; Memes</button>
+            <button id="clear-triage-sel-btn" class="btn btn-ghost btn-sm" type="button">Clear</button>
+            <button id="quarantine-triage-btn" class="btn btn-danger btn-sm" type="button" disabled>
+              Move Selected to _quarantine (<span id="triage-sel-count">0</span>)
+            </button>
+          </div>
+        </div>
+
+        <div class="card table-card">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:36px"><input id="triage-check-all" type="checkbox" /></th>
+                <th style="width:68px">Preview</th>
+                <th>File</th>
+                <th>Category</th>
+                <th>Recommendation</th>
+                <th>Reason &amp; Confidence</th>
+                <th style="text-align:right">Size</th>
+              </tr>
+            </thead>
+            <tbody id="triage-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: DUPLICATE IMAGE PICKER -->
+    <section id="tab-duplicates" class="panel">
+      <div class="card control-card">
+        <div class="row wrap">
+          <div class="field grow">
+            <label for="dup-root">Photo Folder Path</label>
+            <input id="dup-root" type="text" placeholder="/path/to/phone-backup/DCIM" />
+          </div>
+          <div class="field slider-field">
+            <label for="dup-threshold">Similarity Threshold: <strong id="dup-threshold-val">0.88</strong></label>
+            <input id="dup-threshold" type="range" min="0.80" max="0.98" step="0.01" value="0.88" />
+          </div>
+          <button id="dup-scan-btn" class="btn btn-primary" type="button">Scan Duplicates</button>
+          <button id="dup-recluster-btn" class="btn btn-secondary" type="button" disabled>Re-cluster</button>
+        </div>
+        <div id="dup-progress" class="progress-wrap hidden">
+          <div class="progress-meta">
+            <span id="dup-stage">Analyzing...</span>
+            <span id="dup-count"></span>
+          </div>
+          <div class="progress-bar"><div id="dup-bar" class="progress-fill"></div></div>
+        </div>
+      </div>
+
+      <div id="dup-results" class="hidden">
+        <div class="card toolbar">
+          <div id="dup-summary" class="summary-inline"></div>
+          <button id="quarantine-dups-btn" class="btn btn-danger" type="button" disabled>
+            Quarantine Discarded Photos (<span id="dup-discard-count">0</span>)
+          </button>
+        </div>
+        <div id="dup-groups" class="groups-stack"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: 4K UPSCALER -->
+    <section id="tab-upscaler" class="panel">
+      <div class="card control-card">
+        <div class="mode-pills">
+          <button class="mode-pill active" data-mode="upload" type="button">Single Upload</button>
+          <button class="mode-pill" data-mode="single_path" type="button">Single File Path</button>
+          <button class="mode-pill" data-mode="batch_folder" type="button">Batch Folder</button>
+        </div>
+
+        <div id="up-upload-box" class="dropzone">
+          <input id="up-file-input" type="file" accept="image/*,.heic,.heif" />
+          <p id="up-file-label">Drop or select an image (JPG, PNG, WebP, HEIC)</p>
+        </div>
+
+        <div id="up-path-box" class="field hidden">
+          <label id="up-path-label" for="up-path-input">Image File Path</label>
+          <input id="up-path-input" type="text" placeholder="/path/to/photo.jpg" />
+        </div>
+
+        <div class="row wrap" style="margin-top: 12px;">
+          <div class="field">
+            <label for="up-target-mode">Target Size</label>
+            <select id="up-target-mode">
+              <option value="4k" selected>4K (3840px Long Edge)</option>
+              <option value="4x">Native 4x Scale</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="up-format">Output Format</label>
+            <select id="up-format">
+              <option value="png" selected>PNG (Lossless)</option>
+              <option value="jpg">JPEG (Quality 95)</option>
+              <option value="webp">WebP (Quality 95)</option>
+            </select>
+          </div>
+          <label class="checkbox-field">
+            <input id="up-enhance-4k" type="checkbox" checked />
+            <span>Enhance images already &ge; 4K</span>
+          </label>
+          <button id="up-run-btn" class="btn btn-primary" type="button">Upscale to 4K</button>
+        </div>
+
+        <div id="up-progress" class="progress-wrap hidden">
+          <div class="progress-meta">
+            <span id="up-stage">Upscaling...</span>
+            <span id="up-count"></span>
+          </div>
+          <div class="progress-bar"><div id="up-bar" class="progress-fill"></div></div>
+        </div>
+      </div>
+
+      <div id="up-single-result" class="card hidden">
+        <div class="row spread wrap">
+          <div id="up-single-meta" class="summary-inline"></div>
+          <a id="up-download-link" class="btn btn-primary btn-sm" href="#" download>Download 4K Image</a>
+        </div>
+        <div id="compare-container" class="compare-box">
+          <img id="compare-after" alt="Upscaled 4K" />
+          <div id="compare-before-wrap" class="compare-before-wrap">
+            <img id="compare-before" alt="Original" />
+          </div>
+          <div id="compare-divider" class="compare-divider">
+            <div class="compare-handle">&harr;</div>
+          </div>
+          <span class="compare-label label-left">Original</span>
+          <span class="compare-label label-right">4K Upscaled</span>
+        </div>
+      </div>
+
+      <div id="up-batch-result" class="card hidden">
+        <div id="up-batch-meta" class="summary-inline" style="margin-bottom: 12px;"></div>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Input</th>
+              <th>Original</th>
+              <th>Upscaled</th>
+              <th>Time</th>
+              <th>Download</th>
+            </tr>
+          </thead>
+          <tbody id="up-batch-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- QUARANTINE MODAL -->
+  <div id="quarantine-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2>_quarantine Manager (Reversible Trash)</h2>
+        <button id="close-quarantine-btn" class="btn btn-ghost btn-sm" type="button">&times;</button>
+      </div>
+      <div class="row wrap" style="margin-bottom: 12px;">
+        <div class="field grow">
+          <label for="q-root-input">Backup Root Folder</label>
+          <input id="q-root-input" type="text" placeholder="/path/to/phone-backup" />
+        </div>
+        <button id="q-refresh-btn" class="btn btn-secondary" type="button">Load _quarantine</button>
+      </div>
+      <div class="row spread wrap" style="margin-bottom: 10px;">
+        <span id="q-summary" class="muted">Enter a backup folder to inspect quarantined files.</span>
+        <div class="actions-row">
+          <button id="q-select-all-btn" class="btn btn-ghost btn-sm" type="button">Select All</button>
+          <button id="q-restore-btn" class="btn btn-primary btn-sm" type="button" disabled>Restore Selected</button>
+          <button id="q-purge-btn" class="btn btn-danger btn-sm" type="button" disabled>Purge Permanently</button>
+        </div>
+      </div>
+      <div class="modal-scroll">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th style="width:32px"></th>
+              <th>Original Path</th>
+              <th>Category</th>
+              <th>Reason</th>
+              <th style="text-align:right">Size</th>
+            </tr>
+          </thead>
+          <tbody id="q-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- LIGHTBOX MODAL -->
+  <div id="lightbox-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-lightbox">
+      <div class="modal-header">
+        <span id="lightbox-caption">Preview</span>
+        <button id="close-lightbox-btn" class="btn btn-ghost btn-sm" type="button">&times;</button>
+      </div>
+      <div class="lightbox-body">
+        <img id="lightbox-img" alt="Full preview" />
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

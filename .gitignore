@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+/models/
+/outputs/
+_quarantine/
+_upscaled_4k/
+*.pth
+*.safetensors
+.DS_Store
+Thumbs.db

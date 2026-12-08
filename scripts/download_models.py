@@ -1,0 +1,76 @@
+"""One-time model prefetch script for completely offline local execution."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+# Allow running directly as `uv run python scripts/download_models.py`.
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import pyiqa
+from huggingface_hub import hf_hub_download
+from spandrel import ModelLoader
+from transformers import AutoImageProcessor, AutoModel, AutoProcessor
+
+from app.config import (
+    DEDUP_MODEL_ID,
+    LOCAL_ONLY,
+    MODELS_DIR,
+    QUALITY_AVA_MODEL,
+    QUALITY_TECH_MODEL,
+    TRIAGE_MODEL_ID,
+    UPSCALER_FILENAME,
+    UPSCALER_REPO_ID,
+)
+from app.models.manager import get_model_manager
+
+
+def main() -> int:
+    if LOCAL_ONLY:
+        print("ERROR: AIRGAP_MODE=1 is active. Unset AIRGAP_MODE to download models once.")
+        return 1
+
+    print(f"[1/4] Downloading backup triage model: {TRIAGE_MODEL_ID}")
+    AutoProcessor.from_pretrained(TRIAGE_MODEL_ID)
+    AutoModel.from_pretrained(TRIAGE_MODEL_ID)
+
+    print(f"[2/4] Downloading duplicate similarity embedder: {DEDUP_MODEL_ID}")
+    AutoImageProcessor.from_pretrained(DEDUP_MODEL_ID)
+    AutoModel.from_pretrained(DEDUP_MODEL_ID)
+
+    print(f"[3/4] Downloading image quality & aesthetic scorers: {QUALITY_TECH_MODEL}, {QUALITY_AVA_MODEL}")
+    pyiqa.create_metric(QUALITY_TECH_MODEL, device="cpu")
+    pyiqa.create_metric(QUALITY_AVA_MODEL, device="cpu")
+
+    realesrgan_dir = MODELS_DIR / "realesrgan"
+    realesrgan_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[4/4] Downloading 4K upscaler weights: {UPSCALER_REPO_ID}/{UPSCALER_FILENAME}")
+    weights_path = hf_hub_download(
+        repo_id=UPSCALER_REPO_ID,
+        filename=UPSCALER_FILENAME,
+        local_dir=str(realesrgan_dir),
+    )
+    ModelLoader(device="cpu").load_from_file(Path(weights_path))
+
+    status = get_model_manager().get_system_status()
+    print("\nCache verification:")
+    for key, info in status["models"].items():
+        print(f"  - {key}: cached={info['cached']} ({info['model_id']})")
+
+    if not status["all_models_cached"]:
+        print("\nWARNING: Some models did not register as cached.")
+        return 1
+
+    print("\nAll 4 task-specific models are cached locally.")
+    print("Run standard local UI:")
+    print("  uv run uvicorn app.main:app --host 127.0.0.1 --port 8000")
+    print("Run strict offline / air-gapped UI (zero outbound network calls):")
+    print("  AIRGAP_MODE=1 uv run uvicorn app.main:app --host 127.0.0.1 --port 8000")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

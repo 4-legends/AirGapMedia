@@ -1,0 +1,679 @@
+"use strict";
+
+const state = {
+  triageData: null,
+  triageFilter: "all",
+  triageSelected: new Set(),
+  dupData: null,
+  dupDecisions: new Map(),
+  upscaleMode: "upload",
+  quarantineItems: [],
+  quarantineSelected: new Set(),
+};
+
+const $ = (id) => document.getElementById(id);
+
+function esc(val) {
+  return String(val ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function formatBytes(bytes) {
+  if (!bytes) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let idx = 0;
+  let val = bytes;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
+function showToast(msg, isError = false) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.style.borderColor = isError ? "var(--danger)" : "var(--accent)";
+  el.classList.remove("hidden");
+  clearTimeout(showToast._timer);
+  showToast._timer = setTimeout(() => el.classList.add("hidden"), 4000);
+}
+
+async function apiJson(url, opts = {}) {
+  const res = await fetch(url, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.detail || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
+async function pollJob(jobId, onProgress) {
+  while (true) {
+    const job = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`);
+    if (onProgress) onProgress(job);
+    if (job.status === "done") return job.result;
+    if (job.status === "error") throw new Error(job.error || "Background job failed");
+    await new Promise((r) => setTimeout(r, 400));
+  }
+}
+
+function updateProgressUI(prefix, job) {
+  $(`${prefix}-progress`).classList.remove("hidden");
+  $(`${prefix}-stage`).textContent = job.stage || "Working...";
+  const total = job.total || 0;
+  const current = job.current || 0;
+  $(`${prefix}-count`).textContent = total > 0 ? `${current} / ${total}` : "";
+  const pct = total > 0 ? Math.min(100, Math.round((current / total) * 100)) : 25;
+  $(`${prefix}-bar`).style.width = `${pct}%`;
+}
+
+function imageUrl(path, thumb = 1) {
+  return `/api/image?path=${encodeURIComponent(path)}&thumb=${thumb}`;
+}
+
+function openLightbox(path, caption) {
+  $("lightbox-caption").textContent = caption || path;
+  $("lightbox-img").src = imageUrl(path, 0);
+  $("lightbox-modal").classList.remove("hidden");
+}
+
+// --- Status & Navigation ---
+async function refreshStatus() {
+  try {
+    const st = await apiJson("/api/status");
+    const gpuName = st.gpu?.name ? `${st.gpu.name} (${st.gpu.vram_free_mb || "?"} MB free)` : "CPU Mode";
+    const modeTag = st.airgap_mode ? "AIRGAP OFFLINE" : "LOCAL";
+    const cachedCount = Object.values(st.models || {}).filter((m) => m.cached).length;
+    $("status-text").textContent = `${modeTag} · ${gpuName} · ${cachedCount}/4 Models Cached`;
+  } catch (err) {
+    $("status-text").textContent = "Status unavailable";
+  }
+}
+
+document.querySelectorAll(".tab").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
+    btn.classList.add("active");
+    $(`tab-${btn.dataset.tab}`).classList.add("active");
+  });
+});
+
+// Sync folder inputs gently for convenience.
+$("triage-root").addEventListener("change", (e) => {
+  if (!$("dup-root").value) $("dup-root").value = e.target.value;
+  if (!$("q-root-input").value) $("q-root-input").value = e.target.value;
+});
+$("dup-root").addEventListener("change", (e) => {
+  if (!$("q-root-input").value) $("q-root-input").value = e.target.value;
+});
+
+// --- TAB 1: BACKUP TRIAGE ---
+$("triage-scan-btn").addEventListener("click", async () => {
+  const rootDir = $("triage-root").value.trim();
+  if (!rootDir) return showToast("Enter a phone backup folder path", true);
+
+  $("triage-scan-btn").disabled = true;
+  try {
+    const job = await apiJson("/api/triage/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ root_dir: rootDir, run_ai_vision: $("triage-ai-vision").checked }),
+    });
+    const result = await pollJob(job.job_id, (j) => updateProgressUI("triage", j));
+    $("triage-progress").classList.add("hidden");
+    state.triageData = result;
+    state.triageFilter = "all";
+    state.triageSelected = new Set(
+      result.items.filter((it) => it.action === "discard").map((it) => it.path)
+    );
+    $("q-root-input").value = result.root_dir;
+    renderTriage();
+  } catch (err) {
+    showToast(err.message, true);
+  } finally {
+    $("triage-scan-btn").disabled = false;
+  }
+});
+
+function renderTriage() {
+  const data = state.triageData;
+  if (!data) return;
+  $("triage-results").classList.remove("hidden");
+
+  const counts = data.counts_by_action || {};
+  $("triage-stats").innerHTML = `
+    <div class="stat-card"><div class="stat-label">Total Scanned</div><div class="stat-value">${data.total_files}</div></div>
+    <div class="stat-card"><div class="stat-label">Safe Discard (${counts.discard || 0})</div><div class="stat-value" style="color:var(--danger)">${formatBytes(data.reclaimable_bytes)}</div></div>
+    <div class="stat-card"><div class="stat-label">Review Needed (${counts.review || 0})</div><div class="stat-value" style="color:var(--warn)">${formatBytes(data.review_bytes)}</div></div>
+    <div class="stat-card"><div class="stat-label">Keep Protected</div><div class="stat-value" style="color:var(--good)">${counts.keep || 0}</div></div>
+  `;
+
+  const filterDefs = [
+    ["all", `All (${data.items.length})`],
+    ["discard", `Discard (${counts.discard || 0})`],
+    ["review", `Review (${counts.review || 0})`],
+    ["keep", `Keep (${counts.keep || 0})`],
+  ];
+  for (const [cat, cnt] of Object.entries(data.counts_by_category || {})) {
+    filterDefs.push([`cat:${cat}`, `${cat} (${cnt})`]);
+  }
+  const filtersEl = $("triage-filters");
+  filtersEl.innerHTML = "";
+  for (const [key, label] of filterDefs) {
+    const btn = document.createElement("button");
+    btn.className = `chip ${state.triageFilter === key ? "active" : ""}`;
+    btn.textContent = label;
+    btn.onclick = () => {
+      state.triageFilter = key;
+      renderTriage();
+    };
+    filtersEl.appendChild(btn);
+  }
+
+  const filtered = data.items.filter((it) => {
+    if (state.triageFilter === "all") return true;
+    if (state.triageFilter.startsWith("cat:")) return it.category === state.triageFilter.slice(4);
+    return it.action === state.triageFilter;
+  });
+
+  const tbody = $("triage-tbody");
+  tbody.innerHTML = "";
+  for (const it of filtered) {
+    const tr = document.createElement("tr");
+    const checked = state.triageSelected.has(it.path) ? "checked" : "";
+    const previewHtml = it.is_image && it.category !== "corrupt_media"
+      ? `<img class="thumb" src="${imageUrl(it.path, 1)}" loading="lazy" alt="" />`
+      : `<div class="file-badge">${(it.name.split(".").pop() || "FILE").slice(0, 5).toUpperCase()}</div>`;
+    const badgeCls = it.action === "discard" ? "badge-discard" : it.action === "review" ? "badge-review" : "badge-keep";
+    const confTxt = it.confidence < 1.0 ? ` (${Math.round(it.confidence * 100)}%)` : "";
+
+    tr.innerHTML = `
+      <td><input type="checkbox" class="triage-cb" ${checked} /></td>
+      <td class="preview-cell">${previewHtml}</td>
+      <td><div>${esc(it.rel_path)}</div><div class="muted" style="font-size:11px">${it.width ? `${it.width}×${it.height}` : ""}</div></td>
+      <td><span class="badge badge-neutral">${esc(it.category)}</span></td>
+      <td><span class="badge ${badgeCls}">${esc(it.action.toUpperCase())}</span></td>
+      <td>${esc(it.reason)}${confTxt}</td>
+      <td style="text-align:right;white-space:nowrap">${formatBytes(it.size_bytes)}</td>
+    `;
+    const cb = tr.querySelector(".triage-cb");
+    cb.addEventListener("change", () => {
+      if (cb.checked) state.triageSelected.add(it.path);
+      else state.triageSelected.delete(it.path);
+      updateTriageSelectionCount();
+    });
+    const img = tr.querySelector("img.thumb");
+    if (img) img.addEventListener("click", () => openLightbox(it.path, it.rel_path));
+    tbody.appendChild(tr);
+  }
+  updateTriageSelectionCount();
+}
+
+function updateTriageSelectionCount() {
+  const n = state.triageSelected.size;
+  $("triage-sel-count").textContent = n;
+  $("quarantine-triage-btn").disabled = n === 0;
+}
+
+$("select-safe-btn").addEventListener("click", () => {
+  if (!state.triageData) return;
+  state.triageSelected = new Set(state.triageData.items.filter((i) => i.action === "discard").map((i) => i.path));
+  renderTriage();
+});
+$("select-plus-ss-btn").addEventListener("click", () => {
+  if (!state.triageData) return;
+  for (const it of state.triageData.items) {
+    if (it.action === "discard" || it.category === "screenshot" || it.category === "meme_graphic") {
+      state.triageSelected.add(it.path);
+    }
+  }
+  renderTriage();
+});
+$("clear-triage-sel-btn").addEventListener("click", () => {
+  state.triageSelected.clear();
+  renderTriage();
+});
+$("triage-check-all").addEventListener("change", (e) => {
+  if (!state.triageData) return;
+  for (const it of state.triageData.items) {
+    if (state.triageFilter === "all" || state.triageFilter === it.action || state.triageFilter === `cat:${it.category}`) {
+      if (e.target.checked) state.triageSelected.add(it.path);
+      else state.triageSelected.delete(it.path);
+    }
+  }
+  renderTriage();
+});
+
+$("quarantine-triage-btn").addEventListener("click", async () => {
+  if (!state.triageData || state.triageSelected.size === 0) return;
+  const paths = Array.from(state.triageSelected);
+  const reasons = {};
+  const categories = {};
+  for (const it of state.triageData.items) {
+    if (state.triageSelected.has(it.path)) {
+      reasons[it.path] = it.reason;
+      categories[it.path] = it.category;
+    }
+  }
+  try {
+    const res = await apiJson("/api/quarantine/move", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ root_dir: state.triageData.root_dir, paths, reasons, categories }),
+    });
+    const movedSet = new Set(res.moved.map((m) => m.original_path));
+    state.triageData.items = state.triageData.items.filter((it) => !movedSet.has(it.path));
+    state.triageSelected.clear();
+    renderTriage();
+    showToast(`Moved ${res.moved_count} files (${formatBytes(res.total_bytes)}) to _quarantine`);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+// --- TAB 2: DUPLICATE IMAGE PICKER ---
+$("dup-threshold").addEventListener("input", (e) => {
+  $("dup-threshold-val").textContent = Number(e.target.value).toFixed(2);
+});
+
+$("dup-scan-btn").addEventListener("click", async () => {
+  const rootDir = $("dup-root").value.trim();
+  if (!rootDir) return showToast("Enter a photo folder path", true);
+
+  $("dup-scan-btn").disabled = true;
+  try {
+    const job = await apiJson("/api/duplicates/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ root_dir: rootDir, threshold: Number($("dup-threshold").value) }),
+    });
+    const result = await pollJob(job.job_id, (j) => updateProgressUI("dup", j));
+    $("dup-progress").classList.add("hidden");
+    loadDuplicateResult(result);
+    $("dup-recluster-btn").disabled = false;
+    $("q-root-input").value = result.root_dir;
+  } catch (err) {
+    showToast(err.message, true);
+  } finally {
+    $("dup-scan-btn").disabled = false;
+  }
+});
+
+$("dup-recluster-btn").addEventListener("click", async () => {
+  if (!state.dupData) return;
+  try {
+    const result = await apiJson("/api/duplicates/recluster", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ root_dir: state.dupData.root_dir, threshold: Number($("dup-threshold").value) }),
+    });
+    loadDuplicateResult(result);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+function loadDuplicateResult(result) {
+  state.dupData = result;
+  state.dupDecisions.clear();
+  for (const grp of result.clusters) {
+    for (const it of grp.items) {
+      state.dupDecisions.set(it.path, it.recommended_keep ? "keep" : "discard");
+    }
+  }
+  renderDuplicates();
+}
+
+function renderDuplicates() {
+  const data = state.dupData;
+  if (!data) return;
+  $("dup-results").classList.remove("hidden");
+
+  $("dup-summary").innerHTML = `
+    <span><strong>${data.total_images}</strong> photos scanned</span>
+    <span><strong>${data.cluster_count}</strong> duplicate groups</span>
+    <span><strong>${data.duplicate_image_count}</strong> grouped photos</span>
+    <span>Potential savings: <strong>${formatBytes(data.reclaimable_bytes)}</strong></span>
+  `;
+
+  const container = $("dup-groups");
+  container.innerHTML = "";
+  if (data.clusters.length === 0) {
+    container.innerHTML = `<div class="card muted">No duplicate groups found at threshold ${data.threshold}.</div>`;
+    updateDupDiscardCount();
+    return;
+  }
+
+  for (const grp of data.clusters) {
+    const card = document.createElement("div");
+    card.className = "group-card";
+    card.innerHTML = `
+      <div class="group-header">
+        <strong>${grp.count} Similar Photos &middot; Avg Similarity ${(grp.avg_similarity * 100).toFixed(1)}%</strong>
+        <span class="muted">Reclaimable: ${formatBytes(grp.reclaimable_bytes)}</span>
+      </div>
+      <div class="group-grid"></div>
+    `;
+    const grid = card.querySelector(".group-grid");
+    for (const it of grp.items) {
+      const decision = state.dupDecisions.get(it.path) || (it.recommended_keep ? "keep" : "discard");
+      const pCard = document.createElement("div");
+      pCard.className = `photo-card ${decision === "keep" ? "is-keep" : "is-discard"}`;
+      pCard.innerHTML = `
+        <div class="photo-img-wrap">
+          <img src="${imageUrl(it.path, 1)}" loading="lazy" alt="${esc(it.name)}" />
+          ${it.recommended_keep ? `<span class="best-pill">&starf; AI Best Pick</span>` : ""}
+        </div>
+        <div class="photo-body">
+          <div class="photo-title">${esc(it.rel_path)}</div>
+          ${it.pick_reason ? `<div style="font-size:11px;color:var(--good)">${esc(it.pick_reason)}</div>` : ""}
+          <div class="metrics-grid">
+            <span>Score: <strong>${it.composite_score}</strong></span>
+            <span>Sim: ${it.is_exact_match ? "Exact" : `${(it.similarity * 100).toFixed(1)}%`}</span>
+            <span>MUSIQ: ${it.musiq_tech}</span>
+            <span>AVA: ${it.musiq_ava}</span>
+            <span>Sharp: ${it.sharpness}</span>
+            <span>${it.width}&times;${it.height}</span>
+            <span>Size: ${formatBytes(it.size_bytes)}</span>
+          </div>
+          <button class="btn btn-sm toggle-keep-btn ${decision === "keep" ? "btn-secondary" : "btn-danger"}" type="button">
+            ${decision === "keep" ? "Keeping (Click to Discard)" : "Discarding (Click to Keep)"}
+          </button>
+        </div>
+      `;
+      pCard.querySelector("img").addEventListener("click", () => openLightbox(it.path, `${it.rel_path} (${it.width}×${it.height})`));
+      pCard.querySelector(".toggle-keep-btn").addEventListener("click", () => {
+        const next = state.dupDecisions.get(it.path) === "keep" ? "discard" : "keep";
+        state.dupDecisions.set(it.path, next);
+        renderDuplicates();
+      });
+      grid.appendChild(pCard);
+    }
+    container.appendChild(card);
+  }
+  updateDupDiscardCount();
+}
+
+function updateDupDiscardCount() {
+  let count = 0;
+  for (const val of state.dupDecisions.values()) {
+    if (val === "discard") count++;
+  }
+  $("dup-discard-count").textContent = count;
+  $("quarantine-dups-btn").disabled = count === 0;
+}
+
+$("quarantine-dups-btn").addEventListener("click", async () => {
+  if (!state.dupData) return;
+  const paths = [];
+  const reasons = {};
+  const categories = {};
+  for (const grp of state.dupData.clusters) {
+    const kept = grp.items.find((it) => state.dupDecisions.get(it.path) === "keep");
+    for (const it of grp.items) {
+      if (state.dupDecisions.get(it.path) === "discard") {
+        paths.push(it.path);
+        reasons[it.path] = kept ? `Duplicate of kept photo (${kept.name})` : "Duplicate selected for discard";
+        categories[it.path] = "duplicate_photo";
+      }
+    }
+  }
+  if (!paths.length) return;
+  try {
+    const res = await apiJson("/api/quarantine/move", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ root_dir: state.dupData.root_dir, paths, reasons, categories }),
+    });
+    const movedSet = new Set(res.moved.map((m) => m.original_path));
+    for (const p of movedSet) state.dupDecisions.delete(p);
+    state.dupData.clusters = state.dupData.clusters
+      .map((g) => ({ ...g, items: g.items.filter((it) => !movedSet.has(it.path)) }))
+      .filter((g) => g.items.length >= 2);
+    renderDuplicates();
+    showToast(`Moved ${res.moved_count} duplicate photos (${formatBytes(res.total_bytes)}) to _quarantine`);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+// --- TAB 3: 4K UPSCALER ---
+document.querySelectorAll(".mode-pill").forEach((pill) => {
+  pill.addEventListener("click", () => {
+    document.querySelectorAll(".mode-pill").forEach((p) => p.classList.remove("active"));
+    pill.classList.add("active");
+    state.upscaleMode = pill.dataset.mode;
+    $("up-upload-box").classList.toggle("hidden", state.upscaleMode !== "upload");
+    $("up-path-box").classList.toggle("hidden", state.upscaleMode === "upload");
+    $("up-path-label").textContent = state.upscaleMode === "batch_folder" ? "Folder Path (outputs into <folder>/_upscaled_4k/)" : "Image File Path";
+    $("up-path-input").placeholder = state.upscaleMode === "batch_folder" ? "/path/to/photos" : "/path/to/photo.jpg";
+  });
+});
+
+$("up-file-input").addEventListener("change", (e) => {
+  const f = e.target.files?.[0];
+  $("up-file-label").textContent = f ? `Selected: ${f.name} (${formatBytes(f.size)})` : "Drop or select an image (JPG, PNG, WebP, HEIC)";
+});
+
+$("up-run-btn").addEventListener("click", async () => {
+  const mode = $("up-target-mode").value;
+  const outputFormat = $("up-format").value;
+  const enhance = $("up-enhance-4k").checked;
+
+  $("up-run-btn").disabled = true;
+  $("up-single-result").classList.add("hidden");
+  $("up-batch-result").classList.add("hidden");
+
+  try {
+    if (state.upscaleMode === "upload") {
+      const file = $("up-file-input").files?.[0];
+      if (!file) throw new Error("Choose an image file to upload");
+      const form = new FormData();
+      form.append("file", file);
+      form.append("mode", mode);
+      form.append("output_format", outputFormat);
+      form.append("enhance_existing_4k", String(enhance));
+      updateProgressUI("up", { stage: "Upscaling with RealESRGAN_x4plus on GPU...", current: 0, total: 1 });
+      const data = await apiJson("/api/upscale/upload", { method: "POST", body: form });
+      $("up-progress").classList.add("hidden");
+      showSingleUpscale(data.result);
+    } else {
+      const targetPath = $("up-path-input").value.trim();
+      if (!targetPath) throw new Error("Enter a file or folder path");
+      const data = await apiJson("/api/upscale/path", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: targetPath, mode, output_format: outputFormat, enhance_existing_4k: enhance }),
+      });
+      if (data.mode === "batch") {
+        const res = await pollJob(data.job_id, (j) => updateProgressUI("up", j));
+        $("up-progress").classList.add("hidden");
+        showBatchUpscale(res);
+      } else {
+        $("up-progress").classList.add("hidden");
+        showSingleUpscale(data.result);
+      }
+    }
+  } catch (err) {
+    $("up-progress").classList.add("hidden");
+    showToast(err.message, true);
+  } finally {
+    $("up-run-btn").disabled = false;
+  }
+});
+
+function showSingleUpscale(res) {
+  if (res.skipped) {
+    showToast(res.reason);
+    return;
+  }
+  $("up-single-result").classList.remove("hidden");
+  $("up-single-meta").innerHTML = `
+    <span>${res.input_width}&times;${res.input_height} &rarr; <strong>${res.output_width}&times;${res.output_height}</strong></span>
+    <span>Size: <strong>${formatBytes(res.output_bytes)}</strong></span>
+    <span>Time: <strong>${res.elapsed_sec}s</strong></span>
+  `;
+  $("up-download-link").href = `/api/download?path=${encodeURIComponent(res.output_path)}`;
+  $("compare-before").src = imageUrl(res.input_path, 0);
+  $("compare-after").src = imageUrl(res.output_path, 0);
+  setCompareSplit(50);
+}
+
+function showBatchUpscale(res) {
+  $("up-batch-result").classList.remove("hidden");
+  $("up-batch-meta").innerHTML = `
+    <span>Upscaled: <strong>${res.upscaled_count}</strong></span>
+    <span>Skipped (&ge;4K): <strong>${res.skipped_count}</strong></span>
+    <span>Errors: <strong>${res.error_count}</strong></span>
+    <span>Output: <code>${esc(res.output_dir)}</code></span>
+  `;
+  const tbody = $("up-batch-tbody");
+  tbody.innerHTML = "";
+  for (const r of res.results) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td>${esc(r.input_path.split("/").pop())}</td>
+      <td>${r.input_width}&times;${r.input_height}</td>
+      <td>${r.skipped ? `<span class="muted">${esc(r.reason)}</span>` : `${r.output_width}&times;${r.output_height}`}</td>
+      <td>${r.elapsed_sec}s</td>
+      <td>${r.output_path ? `<a class="btn btn-secondary btn-sm" href="/api/download?path=${encodeURIComponent(r.output_path)}" download>Download</a>` : "-"}</td>
+    `;
+    tbody.appendChild(tr);
+  }
+}
+
+// Interactive Before/After split slider
+function setCompareSplit(pct) {
+  const clamped = Math.max(0, Math.min(100, pct));
+  $("compare-before-wrap").style.clipPath = `inset(0 ${100 - clamped}% 0 0)`;
+  $("compare-divider").style.left = `${clamped}%`;
+}
+
+let draggingCompare = false;
+$("compare-container").addEventListener("pointerdown", (e) => {
+  draggingCompare = true;
+  const rect = $("compare-container").getBoundingClientRect();
+  setCompareSplit(((e.clientX - rect.left) / rect.width) * 100);
+});
+window.addEventListener("pointermove", (e) => {
+  if (!draggingCompare) return;
+  const rect = $("compare-container").getBoundingClientRect();
+  setCompareSplit(((e.clientX - rect.left) / rect.width) * 100);
+});
+window.addEventListener("pointerup", () => {
+  draggingCompare = false;
+});
+
+// --- QUARANTINE MODAL ---
+$("open-quarantine-btn").addEventListener("click", () => {
+  $("quarantine-modal").classList.remove("hidden");
+  if ($("q-root-input").value.trim()) loadQuarantine();
+});
+$("close-quarantine-btn").addEventListener("click", () => $("quarantine-modal").classList.add("hidden"));
+$("q-refresh-btn").addEventListener("click", loadQuarantine);
+
+async function loadQuarantine() {
+  const rootDir = $("q-root-input").value.trim();
+  if (!rootDir) return showToast("Enter backup root folder", true);
+  try {
+    const data = await apiJson(`/api/quarantine/list?root_dir=${encodeURIComponent(rootDir)}`);
+    state.quarantineItems = data.items || [];
+    state.quarantineSelected.clear();
+    $("q-summary").textContent = `${data.count} items in _quarantine (${formatBytes(data.total_bytes)})`;
+    renderQuarantineTable();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+function renderQuarantineTable() {
+  const tbody = $("q-tbody");
+  tbody.innerHTML = "";
+  for (const item of state.quarantineItems) {
+    const tr = document.createElement("tr");
+    const checked = state.quarantineSelected.has(item.id) ? "checked" : "";
+    tr.innerHTML = `
+      <td><input type="checkbox" class="q-cb" ${checked} /></td>
+      <td>${esc(item.rel_path)}</td>
+      <td><span class="badge badge-neutral">${esc(item.category)}</span></td>
+      <td>${esc(item.reason)}</td>
+      <td style="text-align:right">${formatBytes(item.size_bytes)}</td>
+    `;
+    const cb = tr.querySelector(".q-cb");
+    cb.addEventListener("change", () => {
+      if (cb.checked) state.quarantineSelected.add(item.id);
+      else state.quarantineSelected.delete(item.id);
+      updateQuarantineButtons();
+    });
+    tbody.appendChild(tr);
+  }
+  updateQuarantineButtons();
+}
+
+function updateQuarantineButtons() {
+  const n = state.quarantineSelected.size;
+  $("q-restore-btn").disabled = n === 0;
+  $("q-purge-btn").disabled = state.quarantineItems.length === 0;
+}
+
+$("q-select-all-btn").addEventListener("click", () => {
+  if (state.quarantineSelected.size === state.quarantineItems.length) state.quarantineSelected.clear();
+  else state.quarantineSelected = new Set(state.quarantineItems.map((i) => i.id));
+  renderQuarantineTable();
+});
+
+$("q-restore-btn").addEventListener("click", async () => {
+  const rootDir = $("q-root-input").value.trim();
+  const entryIds = Array.from(state.quarantineSelected);
+  if (!rootDir || !entryIds.length) return;
+  try {
+    const res = await apiJson("/api/quarantine/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ root_dir: rootDir, entry_ids: entryIds }),
+    });
+    showToast(`Restored ${res.restored_count} files`);
+    await loadQuarantine();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+$("q-purge-btn").addEventListener("click", async () => {
+  const rootDir = $("q-root-input").value.trim();
+  if (!rootDir) return;
+  const entryIds = state.quarantineSelected.size > 0 ? Array.from(state.quarantineSelected) : null;
+  const countLabel = entryIds ? `${entryIds.length} selected files` : "ALL quarantined files";
+  if (!window.confirm(`Permanently delete ${countLabel}? This cannot be undone.`)) return;
+  try {
+    const res = await apiJson("/api/quarantine/purge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ root_dir: rootDir, entry_ids: entryIds, confirm: true }),
+    });
+    showToast(`Permanently purged ${res.purged_count} files (${formatBytes(res.purged_bytes)})`);
+    await loadQuarantine();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+// --- LIGHTBOX ---
+$("close-lightbox-btn").addEventListener("click", () => $("lightbox-modal").classList.add("hidden"));
+$("lightbox-modal").addEventListener("click", (e) => {
+  if (e.target === $("lightbox-modal")) $("lightbox-modal").classList.add("hidden");
+});
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    $("lightbox-modal").classList.add("hidden");
+    $("quarantine-modal").classList.add("hidden");
+  }
+});
+
+refreshStatus();
