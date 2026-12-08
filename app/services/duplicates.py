@@ -134,20 +134,26 @@ def _score_and_rank_clusters(
         duplicate_image_count += len(ranked)
         reclaimable_bytes += sum(it["size_bytes"] for it in ranked if not it["recommended_keep"])
         avg_sim = sum(it["similarity"] for it in ranked) / len(ranked)
+        is_exact_group = len({hashes[idx] for idx, _ in member_pairs}) == 1
         clusters.append({
             "cluster_id": f"group_{group_idx}",
             "count": len(ranked),
             "avg_similarity": round(avg_sim, 4),
+            "is_exact_group": is_exact_group,
             "reclaimable_bytes": sum(it["size_bytes"] for it in ranked if not it["recommended_keep"]),
             "items": ranked,
         })
 
-    clusters.sort(key=lambda c: (-c["reclaimable_bytes"], -c["count"], c["cluster_id"]))
+    # Safest first: byte-identical groups, then near-duplicates by descending similarity.
+    clusters.sort(key=lambda c: (not c["is_exact_group"], -c["avg_similarity"], -c["reclaimable_bytes"], c["cluster_id"]))
+    exact_group_count = sum(1 for c in clusters if c["is_exact_group"])
 
     return {
         "root_dir": cache_entry["root_dir"],
         "total_images": len(paths),
         "cluster_count": len(clusters),
+        "exact_group_count": exact_group_count,
+        "near_group_count": len(clusters) - exact_group_count,
         "duplicate_image_count": duplicate_image_count,
         "reclaimable_bytes": reclaimable_bytes,
         "threshold": threshold,

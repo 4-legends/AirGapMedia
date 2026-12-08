@@ -10,6 +10,8 @@ const state = {
   triageSelected: new Set(),
   dupData: null,
   dupPage: 1,
+  dupFilter: "all",
+  dupGroupStatus: new Map(),
   dupDecisions: new Map(),
   upscaleMode: "upload",
   quarantineItems: [],
@@ -420,126 +422,273 @@ $("dup-recluster-btn").addEventListener("click", async () => {
 function loadDuplicateResult(result) {
   state.dupData = result;
   state.dupPage = 1;
+  state.dupFilter = "all";
   state.dupDecisions.clear();
-  for (const grp of result.clusters) {
-    for (const it of grp.items) {
-      state.dupDecisions.set(it.path, it.recommended_keep ? "keep" : "discard");
+  // Nothing is discarded until the user accepts a group (status: pending | accepted | keep_all | custom).
+  state.dupGroupStatus = new Map(result.clusters.map((g) => [g.cluster_id, "pending"]));
+  renderDuplicates();
+}
+
+function dupGroupStatus(grp) {
+  return state.dupGroupStatus.get(grp.cluster_id) || "pending";
+}
+
+function setGroupStatus(grp, status) {
+  state.dupGroupStatus.set(grp.cluster_id, status);
+  for (const it of grp.items) {
+    const keep = status === "keep_all" || status === "pending" || it.recommended_keep;
+    state.dupDecisions.set(it.path, keep ? "keep" : "discard");
+  }
+}
+
+function itemDecision(grp, it) {
+  if (dupGroupStatus(grp) === "pending") return it.recommended_keep ? "suggest_keep" : "suggest_discard";
+  return state.dupDecisions.get(it.path) || "keep";
+}
+
+function getFilteredDupGroups() {
+  const data = state.dupData;
+  if (!data) return [];
+  return data.clusters.filter((g) => {
+    switch (state.dupFilter) {
+      case "exact": return g.is_exact_group;
+      case "near": return !g.is_exact_group;
+      case "pending": return dupGroupStatus(g) === "pending";
+      case "decided": return dupGroupStatus(g) !== "pending";
+      default: return true;
+    }
+  });
+}
+
+function currentDupPageGroups() {
+  const filtered = getFilteredDupGroups();
+  const start = (state.dupPage - 1) * DUP_PAGE_SIZE;
+  return filtered.slice(start, start + DUP_PAGE_SIZE);
+}
+
+function renderDupToolbar() {
+  const data = state.dupData;
+  let pending = 0;
+  let decided = 0;
+  let exactPending = 0;
+  for (const g of data.clusters) {
+    if (dupGroupStatus(g) === "pending") {
+      pending++;
+      if (g.is_exact_group) exactPending++;
+    } else {
+      decided++;
     }
   }
-  renderDuplicates();
+  const exactTotal = data.clusters.filter((g) => g.is_exact_group).length;
+  $("dup-summary").innerHTML = `
+    <span><strong>${data.total_images}</strong> photos scanned</span>
+    <span><strong>${data.cluster_count}</strong> groups (<strong>${exactTotal}</strong> exact copies, <strong>${data.cluster_count - exactTotal}</strong> look-alikes)</span>
+    <span>Reviewed: <strong>${decided}</strong> / ${data.cluster_count}</span>
+  `;
+
+  const chips = [
+    ["all", `All (${data.cluster_count})`],
+    ["pending", `Needs review (${pending})`],
+    ["decided", `Decided (${decided})`],
+    ["exact", `Exact copies (${exactTotal})`],
+    ["near", `Look-alikes (${data.cluster_count - exactTotal})`],
+  ];
+  const el = $("dup-filters");
+  el.innerHTML = "";
+  for (const [key, label] of chips) {
+    const b = document.createElement("button");
+    b.className = `chip ${state.dupFilter === key ? "active" : ""}`;
+    b.textContent = label;
+    b.onclick = () => {
+      state.dupFilter = key;
+      state.dupPage = 1;
+      renderDuplicates();
+    };
+    el.appendChild(b);
+  }
+  $("dup-accept-exact-btn").textContent = `Accept AI picks for exact copies (${exactPending})`;
+  $("dup-accept-exact-btn").disabled = exactPending === 0;
+  const pagePending = currentDupPageGroups().filter((g) => dupGroupStatus(g) === "pending").length;
+  $("dup-accept-page-btn").textContent = `Accept AI picks on this page (${pagePending})`;
+  $("dup-accept-page-btn").disabled = pagePending === 0;
+  $("dup-reset-btn").disabled = decided === 0;
 }
 
 function renderDuplicates() {
   const data = state.dupData;
   if (!data) return;
   $("dup-results").classList.remove("hidden");
-
-  $("dup-summary").innerHTML = `
-    <span><strong>${data.total_images}</strong> photos scanned</span>
-    <span><strong>${data.cluster_count}</strong> duplicate groups</span>
-    <span><strong>${data.duplicate_image_count}</strong> grouped photos</span>
-    <span>Potential savings: <strong>${formatBytes(data.reclaimable_bytes)}</strong></span>
-  `;
+  renderDupToolbar();
 
   const container = $("dup-groups");
   container.innerHTML = "";
-  if (data.clusters.length === 0) {
-    container.innerHTML = `<div class="card muted">No duplicate groups found at threshold ${data.threshold}.</div>`;
+  const filtered = getFilteredDupGroups();
+  if (filtered.length === 0) {
+    container.innerHTML = `<div class="card muted">No groups in this view${data.clusters.length === 0 ? ` (threshold ${data.threshold})` : ""}.</div>`;
     $("dup-pagination").classList.add("hidden");
     updateDupDiscardCount();
     return;
   }
 
-  const totalPages = Math.max(1, Math.ceil(data.clusters.length / DUP_PAGE_SIZE));
+  const totalPages = Math.max(1, Math.ceil(filtered.length / DUP_PAGE_SIZE));
   if (state.dupPage > totalPages) state.dupPage = totalPages;
-  const pageStart = (state.dupPage - 1) * DUP_PAGE_SIZE;
-  const pageGroups = data.clusters.slice(pageStart, pageStart + DUP_PAGE_SIZE);
-
   const frag = document.createDocumentFragment();
-  for (const grp of pageGroups) {
-    const card = document.createElement("div");
-    card.className = "group-card";
-    card.innerHTML = `
-      <div class="group-header">
-        <strong>${grp.count} Similar Photos &middot; Avg Similarity ${(grp.avg_similarity * 100).toFixed(1)}%</strong>
-        <span class="muted">Reclaimable: ${formatBytes(grp.reclaimable_bytes)}</span>
-      </div>
-      <div class="group-grid"></div>
-    `;
-    const grid = card.querySelector(".group-grid");
-    for (const it of grp.items) {
-      const decision = state.dupDecisions.get(it.path) || (it.recommended_keep ? "keep" : "discard");
-      const pCard = document.createElement("div");
-      pCard.className = `photo-card ${decision === "keep" ? "is-keep" : "is-discard"}`;
-      pCard.innerHTML = `
-        <div class="photo-img-wrap">
-          <img src="${imageUrl(it.path, 1)}" loading="lazy" alt="${esc(it.name)}" />
-          ${it.recommended_keep ? `<span class="best-pill">&starf; AI Best Pick</span>` : ""}
-        </div>
-        <div class="photo-body">
-          <div class="photo-title">${esc(it.rel_path)}</div>
-          ${it.pick_reason ? `<div style="font-size:11px;color:var(--good)">${esc(it.pick_reason)}</div>` : ""}
-          <div class="metrics-grid">
-            <span>Score: <strong>${it.composite_score}</strong></span>
-            <span>Sim: ${it.is_exact_match ? "Exact" : `${(it.similarity * 100).toFixed(1)}%`}</span>
-            <span>MUSIQ: ${it.musiq_tech}</span>
-            <span>AVA: ${it.musiq_ava}</span>
-            <span>Sharp: ${it.sharpness}</span>
-            <span>${it.width}&times;${it.height}</span>
-            <span>Size: ${formatBytes(it.size_bytes)}</span>
-          </div>
-          <button class="btn btn-sm toggle-keep-btn ${decision === "keep" ? "btn-secondary" : "btn-danger"}" type="button">
-            ${decision === "keep" ? "Keeping (Click to Discard)" : "Discarding (Click to Keep)"}
-          </button>
-        </div>
-      `;
-      pCard.querySelector("img").addEventListener("click", () => openLightbox(it.path, `${it.rel_path} (${it.width}×${it.height})`));
-      const toggleBtn = pCard.querySelector(".toggle-keep-btn");
-      toggleBtn.addEventListener("click", () => {
-        const next = state.dupDecisions.get(it.path) === "keep" ? "discard" : "keep";
-        state.dupDecisions.set(it.path, next);
-        pCard.className = `photo-card ${next === "keep" ? "is-keep" : "is-discard"}`;
-        toggleBtn.className = `btn btn-sm toggle-keep-btn ${next === "keep" ? "btn-secondary" : "btn-danger"}`;
-        toggleBtn.textContent = next === "keep" ? "Keeping (Click to Discard)" : "Discarding (Click to Keep)";
-        updateDupDiscardCount();
-      });
-      grid.appendChild(pCard);
-    }
-    frag.appendChild(card);
+  for (const grp of currentDupPageGroups()) {
+    frag.appendChild(renderDupGroupCard(grp));
   }
   container.appendChild(frag);
-  renderPagination($("dup-pagination"), state.dupPage, totalPages, data.clusters.length, DUP_PAGE_SIZE, (p) => {
+  renderPagination($("dup-pagination"), state.dupPage, totalPages, filtered.length, DUP_PAGE_SIZE, (p) => {
     state.dupPage = p;
     renderDuplicates();
+    $("dup-results").scrollIntoView({ behavior: "smooth" });
   });
+  updateDupDiscardCount();
+}
+
+function renderDupGroupCard(grp) {
+  const status = dupGroupStatus(grp);
+  const statusBadge = {
+    pending: `<span class="badge badge-review">Needs review</span>`,
+    accepted: `<span class="badge badge-keep">AI pick accepted</span>`,
+    keep_all: `<span class="badge badge-neutral">Keeping all</span>`,
+    custom: `<span class="badge badge-keep">Custom choice</span>`,
+  }[status];
+  const kindBadge = grp.is_exact_group
+    ? `<span class="badge badge-neutral">Exact copies</span>`
+    : `<span class="badge badge-neutral">Look-alike ${(grp.avg_similarity * 100).toFixed(1)}%</span>`;
+
+  const card = document.createElement("div");
+  card.className = `group-card group-${status}`;
+  card.innerHTML = `
+    <div class="group-header">
+      <div class="actions-row"><strong>${grp.count} photos</strong>${kindBadge}${statusBadge}</div>
+      <div class="actions-row">
+        <button class="btn btn-primary btn-sm g-accept" type="button" ${status === "accepted" ? "disabled" : ""}>Accept AI pick</button>
+        <button class="btn btn-secondary btn-sm g-keepall" type="button" ${status === "keep_all" ? "disabled" : ""}>Keep all</button>
+        ${status !== "pending" ? `<button class="btn btn-ghost btn-sm g-undo" type="button">Undo</button>` : ""}
+      </div>
+    </div>
+    <div class="group-grid"></div>
+  `;
+  card.querySelector(".g-accept").onclick = () => { setGroupStatus(grp, "accepted"); rerenderGroup(card, grp); };
+  card.querySelector(".g-keepall").onclick = () => { setGroupStatus(grp, "keep_all"); rerenderGroup(card, grp); };
+  const undo = card.querySelector(".g-undo");
+  if (undo) undo.onclick = () => { setGroupStatus(grp, "pending"); rerenderGroup(card, grp); };
+
+  const grid = card.querySelector(".group-grid");
+  for (const it of grp.items) {
+    const d = itemDecision(grp, it);
+    const cls = { keep: "is-keep", discard: "is-discard", suggest_keep: "is-suggest-keep", suggest_discard: "is-suggest-discard" }[d];
+    const btnLabel = {
+      keep: "Keeping (click to discard)",
+      discard: "Discarding (click to keep)",
+      suggest_keep: "Suggested: keep",
+      suggest_discard: "Suggested: discard (click to discard now)",
+    }[d];
+    const btnCls = d === "discard" ? "btn-danger" : "btn-secondary";
+    const pCard = document.createElement("div");
+    pCard.className = `photo-card ${cls}`;
+    pCard.innerHTML = `
+      <div class="photo-img-wrap">
+        <img src="${imageUrl(it.path, 1)}" loading="lazy" alt="${esc(it.name)}" />
+        ${it.recommended_keep ? `<span class="best-pill">&starf; AI Best Pick</span>` : ""}
+      </div>
+      <div class="photo-body">
+        <div class="photo-title">${esc(it.rel_path)}</div>
+        ${it.pick_reason ? `<div style="font-size:11px;color:var(--good)">${esc(it.pick_reason)}</div>` : ""}
+        <div class="metrics-grid">
+          <span>Score: <strong>${it.composite_score}</strong></span>
+          <span>Sim: ${it.is_exact_match ? "Exact" : `${(it.similarity * 100).toFixed(1)}%`}</span>
+          <span>MUSIQ: ${it.musiq_tech}</span>
+          <span>AVA: ${it.musiq_ava}</span>
+          <span>Sharp: ${it.sharpness}</span>
+          <span>${it.width}&times;${it.height}</span>
+          <span>Size: ${formatBytes(it.size_bytes)}</span>
+        </div>
+        <button class="btn btn-sm toggle-keep-btn ${btnCls}" type="button">${btnLabel}</button>
+      </div>
+    `;
+    pCard.querySelector("img").addEventListener("click", () => openLightbox(it.path, `${it.rel_path} (${it.width}×${it.height})`));
+    pCard.querySelector(".toggle-keep-btn").addEventListener("click", () => {
+      if (dupGroupStatus(grp) === "pending") {
+        // First manual click on a pending group: start from keep-all, then flip this photo.
+        setGroupStatus(grp, "keep_all");
+      }
+      const next = state.dupDecisions.get(it.path) === "keep" ? "discard" : "keep";
+      state.dupDecisions.set(it.path, next);
+      state.dupGroupStatus.set(grp.cluster_id, "custom");
+      rerenderGroup(card, grp);
+    });
+    grid.appendChild(pCard);
+  }
+  return card;
+}
+
+function rerenderGroup(card, grp) {
+  card.replaceWith(renderDupGroupCard(grp));
+  renderDupToolbar();
   updateDupDiscardCount();
 }
 
 function updateDupDiscardCount() {
   let count = 0;
-  for (const val of state.dupDecisions.values()) {
-    if (val === "discard") count++;
+  let bytes = 0;
+  if (state.dupData) {
+    for (const g of state.dupData.clusters) {
+      if (dupGroupStatus(g) === "pending") continue;
+      for (const it of g.items) {
+        if (state.dupDecisions.get(it.path) === "discard") {
+          count++;
+          bytes += it.size_bytes;
+        }
+      }
+    }
   }
   $("dup-discard-count").textContent = count;
+  $("dup-discard-bytes").textContent = formatBytes(bytes);
   $("quarantine-dups-btn").disabled = count === 0;
 }
+
+$("dup-accept-exact-btn").addEventListener("click", () => {
+  if (!state.dupData) return;
+  for (const g of state.dupData.clusters) {
+    if (g.is_exact_group && dupGroupStatus(g) === "pending") setGroupStatus(g, "accepted");
+  }
+  renderDuplicates();
+});
+$("dup-accept-page-btn").addEventListener("click", () => {
+  for (const g of currentDupPageGroups()) {
+    if (dupGroupStatus(g) === "pending") setGroupStatus(g, "accepted");
+  }
+  renderDuplicates();
+});
+$("dup-reset-btn").addEventListener("click", () => {
+  if (!state.dupData || !window.confirm("Reset all duplicate decisions back to 'Needs review'?")) return;
+  for (const g of state.dupData.clusters) setGroupStatus(g, "pending");
+  renderDuplicates();
+});
 
 $("quarantine-dups-btn").addEventListener("click", async () => {
   if (!state.dupData) return;
   const paths = [];
   const reasons = {};
   const categories = {};
+  let allDiscardGroups = 0;
   for (const grp of state.dupData.clusters) {
+    if (dupGroupStatus(grp) === "pending") continue;
     const kept = grp.items.find((it) => state.dupDecisions.get(it.path) === "keep");
+    if (!kept) allDiscardGroups++;
     for (const it of grp.items) {
       if (state.dupDecisions.get(it.path) === "discard") {
         paths.push(it.path);
         reasons[it.path] = kept ? `Duplicate of kept photo (${kept.name})` : "Duplicate selected for discard";
-        categories[it.path] = "duplicate_photo";
+        categories[it.path] = grp.is_exact_group ? "exact_duplicate_photo" : "duplicate_photo";
       }
     }
   }
   if (!paths.length) return;
+  const warn = allDiscardGroups ? `\n\nWARNING: ${allDiscardGroups} group(s) have NO photo kept.` : "";
+  if (!window.confirm(`Move ${paths.length} discarded photos from reviewed groups to _quarantine?${warn}`)) return;
   try {
     const res = await apiJson("/api/quarantine/move", {
       method: "POST",
@@ -551,6 +700,7 @@ $("quarantine-dups-btn").addEventListener("click", async () => {
     state.dupData.clusters = state.dupData.clusters
       .map((g) => ({ ...g, items: g.items.filter((it) => !movedSet.has(it.path)) }))
       .filter((g) => g.items.length >= 2);
+    state.dupData.cluster_count = state.dupData.clusters.length;
     renderDuplicates();
     showToast(`Moved ${res.moved_count} duplicate photos (${formatBytes(res.total_bytes)}) to _quarantine`);
   } catch (err) {

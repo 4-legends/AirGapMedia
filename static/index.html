@@ -131,11 +131,24 @@
       </div>
 
       <div id="dup-results" class="hidden">
-        <div class="card toolbar">
-          <div id="dup-summary" class="summary-inline"></div>
-          <button id="quarantine-dups-btn" class="btn btn-danger" type="button" disabled>
-            Quarantine Discarded Photos (<span id="dup-discard-count">0</span>)
-          </button>
+        <div class="card">
+          <div class="toolbar" style="margin-bottom:10px">
+            <div id="dup-summary" class="summary-inline"></div>
+            <button id="quarantine-dups-btn" class="btn btn-danger" type="button" disabled>
+              Quarantine Discarded (<span id="dup-discard-count">0</span> &middot; <span id="dup-discard-bytes">0 B</span>)
+            </button>
+          </div>
+          <p class="muted" style="margin:0 0 10px;font-size:12px">
+            Nothing is discarded until you accept a group. Exact copies are byte-identical and safe to accept in bulk; review look-alikes visually.
+          </p>
+          <div class="toolbar">
+            <div id="dup-filters" class="filter-chips"></div>
+            <div class="actions-row">
+              <button id="dup-accept-exact-btn" class="btn btn-primary btn-sm" type="button">Accept AI picks for exact copies</button>
+              <button id="dup-accept-page-btn" class="btn btn-secondary btn-sm" type="button">Accept AI picks on this page</button>
+              <button id="dup-reset-btn" class="btn btn-ghost btn-sm" type="button">Reset decisions</button>
+            </div>
+          </div>
         </div>
         <div id="dup-groups" class="groups-stack"></div>
         <div id="dup-pagination" class="pagination hidden"></div>

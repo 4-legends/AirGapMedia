@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+import os
 import threading
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -18,6 +20,9 @@ from app.config import LOCAL_ONLY, QUALITY_AVA_MODEL, QUALITY_TECH_MODEL
 from app.media import load_image_rgb
 from app.models.manager import are_pyiqa_weights_cached
 from app.models.triage_model import compute_image_diagnostics
+
+
+STREAMS_PER_GPU = 3
 
 
 def _compute_exposure_score(mean_luma: float, std_luma: float) -> float:
@@ -132,22 +137,30 @@ class ImageQualityScorer:
         self.tech_metric = self._replicas[0][1]
         self.ava_metric = self._replicas[0][2]
 
-    def _score_with_replica(self, replica_idx: int, img_rgb: Image.Image) -> dict[str, float]:
-        dev, tech_metric, ava_metric = self._replicas[replica_idx]
+    @staticmethod
+    def _prepare(img_rgb: Image.Image) -> tuple[np.ndarray, dict[str, Any]]:
+        """CPU-side work: diagnostics + resize to <=1024px uint8 array (runs in the prefetch pool)."""
         diag = compute_image_diagnostics(img_rgb)
-
         work = img_rgb
         if max(work.size) > 1024:
             work = work.copy()
-            work.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+            work.thumbnail((1024, 1024), Image.Resampling.BILINEAR)
+        return np.ascontiguousarray(np.asarray(work, dtype=np.uint8)), diag
 
-        arr = np.asarray(work, dtype=np.float32) / 255.0
-        tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(dev)
+    def _prepare_path(self, path: Path) -> tuple[np.ndarray, dict[str, Any], int, int] | None:
+        try:
+            img = load_image_rgb(path, draft_size=1024)
+            arr, diag = self._prepare(img)
+            return arr, diag, img.width, img.height
+        except Exception:
+            return None
 
+    def _gpu_score(self, replica_idx: int, arr: np.ndarray, diag: dict[str, Any]) -> dict[str, float]:
+        dev, tech_metric, ava_metric = self._replicas[replica_idx]
+        tensor = torch.from_numpy(arr).to(dev, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float().div_(255.0)
         with torch.inference_mode():
             tech_score = float(tech_metric(tensor).squeeze().item())
             ava_score = float(ava_metric(tensor).squeeze().item())
-
         return {
             "musiq_tech": round(tech_score, 2),
             "musiq_ava": round(ava_score, 2),
@@ -159,14 +172,18 @@ class ImageQualityScorer:
 
     def score_image(self, img_rgb: Image.Image) -> dict[str, float]:
         """Score an EXIF-transposed RGB PIL image without ever passing raw paths to pyiqa."""
-        return self._score_with_replica(0, img_rgb)
+        arr, diag = self._prepare(img_rgb)
+        return self._gpu_score(0, arr, diag)
 
     def score_path(self, path: Path, replica_idx: int = 0) -> dict[str, Any]:
         """Load an image path (supporting HEIC/EXIF) and compute all quality scores."""
-        img = load_image_rgb(path, draft_size=1024)
-        scores = self._score_with_replica(replica_idx, img)
-        scores["width"] = img.width
-        scores["height"] = img.height
+        prepared = self._prepare_path(path)
+        if prepared is None:
+            raise ValueError(f"Cannot decode image: {path}")
+        arr, diag, w, h = prepared
+        scores = self._gpu_score(replica_idx, arr, diag)
+        scores["width"] = w
+        scores["height"] = h
         return scores
 
     def score_paths(
@@ -174,23 +191,42 @@ class ImageQualityScorer:
         paths: list[Path],
         progress_cb: Callable[[int, int], None] | None = None,
     ) -> dict[Path, dict[str, Any]]:
-        """Score multiple image paths in parallel across all available GPUs."""
+        """Score many images: all CPU cores decode/resize ahead while every GPU runs MUSIQ."""
         total = len(paths)
         if total == 0:
             return {}
 
-        num_workers = min(len(self._replicas), total)
+        num_gpus = min(len(self._replicas), total)
+        cpu_threads = max(2, os.cpu_count() or 4)
         out: dict[Path, dict[str, Any]] = {}
         lock = threading.Lock()
         done = 0
 
-        def _worker(replica_idx: int, shard: list[Path]) -> None:
+        def _gpu_worker(replica_idx: int, shard: list[Path], cpu_pool: ThreadPoolExecutor) -> None:
             nonlocal done
-            for p in shard:
-                try:
-                    sc = self.score_path(p, replica_idx=replica_idx)
-                except Exception:
-                    sc = None
+            # Bounded sliding window keeps RAM flat (~3 MB per prefetched 1024px image).
+            window = max(4, cpu_threads)
+            pending: deque = deque()
+            it = iter(shard)
+            for p in it:
+                pending.append((p, cpu_pool.submit(self._prepare_path, p)))
+                if len(pending) >= window:
+                    break
+            while pending:
+                p, fut = pending.popleft()
+                nxt = next(it, None)
+                if nxt is not None:
+                    pending.append((nxt, cpu_pool.submit(self._prepare_path, nxt)))
+                prepared = fut.result()
+                sc = None
+                if prepared is not None:
+                    arr, diag, w, h = prepared
+                    try:
+                        sc = self._gpu_score(replica_idx, arr, diag)
+                        sc["width"] = w
+                        sc["height"] = h
+                    except Exception:
+                        sc = None
                 with lock:
                     if sc is not None:
                         out[p] = sc
@@ -199,13 +235,12 @@ class ImageQualityScorer:
                 if progress_cb is not None and (cur % 4 == 0 or cur == total):
                     progress_cb(cur, total)
 
-        if num_workers == 1:
-            _worker(0, paths)
-        else:
-            shards = [paths[i::num_workers] for i in range(num_workers)]
-            with ThreadPoolExecutor(max_workers=num_workers) as pool:
-                futs = [pool.submit(_worker, i, shard) for i, shard in enumerate(shards)]
-                for f in futs:
-                    f.result()
+        # Two streams per GPU hide MUSIQ's per-image Python/launch overhead.
+        n_streams = min(total, num_gpus * STREAMS_PER_GPU)
+        shards = [paths[i::n_streams] for i in range(n_streams)]
+        with ThreadPoolExecutor(max_workers=cpu_threads) as cpu_pool, ThreadPoolExecutor(max_workers=n_streams) as gpu_pool:
+            futs = [gpu_pool.submit(_gpu_worker, i % num_gpus, shard, cpu_pool) for i, shard in enumerate(shards)]
+            for f in futs:
+                f.result()
 
         return out

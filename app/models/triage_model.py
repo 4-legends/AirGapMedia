@@ -136,9 +136,13 @@ class ImageTriageClassifier:
             nonlocal processed
             dev, processor, model = self._replicas[replica_idx]
             with ThreadPoolExecutor(max_workers=decode_threads) as pool:
-                for start in range(0, len(shard_paths), batch_size):
-                    batch_paths = shard_paths[start : start + batch_size]
-                    decoded = [d for d in pool.map(_decode_for_triage, batch_paths) if d is not None]
+                batches = [shard_paths[i : i + batch_size] for i in range(0, len(shard_paths), batch_size)]
+                nxt = [pool.submit(_decode_for_triage, x) for x in batches[0]] if batches else []
+                for bi, batch_paths in enumerate(batches):
+                    cur_futs = nxt
+                    # Decode the next batch on CPU while this batch runs on the GPU.
+                    nxt = [pool.submit(_decode_for_triage, x) for x in batches[bi + 1]] if bi + 1 < len(batches) else []
+                    decoded = [d for d in (f.result() for f in cur_futs) if d is not None]
 
                     batch_out: dict[Path, dict[str, Any]] = {}
                     if decoded:
