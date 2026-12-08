@@ -1,4 +1,4 @@
-# On-Prem Media Suite
+# AirGapMedia
 
 A 100% local, privacy-preserving Web UI (`127.0.0.1:8000`) for cleaning phone backups, picking the sharpest duplicate photos, and upscaling images to 4K on your own GPU—with zero outbound telemetry, zero cloud APIs, and zero external browser CDNs.
 

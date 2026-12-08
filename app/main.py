@@ -30,7 +30,7 @@ from app.services.upscale import upscale_folder, upscale_single_file, upscale_up
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="Local On-Prem Media Suite", version="0.1.0")
+app = FastAPI(title="AirGapMedia", version="0.1.0")
 
 _ROOTS_LOCK = threading.Lock()
 _ALLOWED_ROOTS: set[Path] = {OUTPUTS_DIR.resolve()}

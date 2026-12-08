@@ -1,5 +1,5 @@
 [project]
-name = "on-prem-image-upscaler"
+name = "AirGapMedia"
 version = "0.1.0"
 description = "100% local AI suite for phone backup cleanup, duplicate photo selection, and 4K image upscaling."
 readme = "README.md"
