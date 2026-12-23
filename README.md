@@ -39,3 +39,7 @@ A 100% local, privacy-preserving Web UI (`127.0.0.1:8000`) for cleaning phone ba
 ```bash
 uv run pytest -v
 ```
+
+## License
+
+MIT with a No-AI-Training restriction: this code may not be used to train or improve AI models (including Anthropic's Claude) without written permission. See [LICENSE](LICENSE).

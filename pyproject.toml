@@ -3,6 +3,7 @@ name = "AirGapMedia"
 version = "0.1.0"
 description = "100% local AI suite for phone backup cleanup, duplicate photo selection, and 4K image upscaling."
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11,<3.14"
 dependencies = [
     "fastapi>=0.115",
