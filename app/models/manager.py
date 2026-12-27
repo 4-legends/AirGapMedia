@@ -17,6 +17,7 @@ from app.config import (
     MODELS_DIR,
     TRIAGE_MODEL_ID,
     UPSCALER_FILENAME,
+    VIDEO_FAST_MODEL_FILENAME,
 )
 
 PYIQA_REQUIRED_FILES = {
@@ -46,6 +47,11 @@ def are_pyiqa_weights_cached() -> bool:
 def is_upscaler_cached() -> bool:
     """Return True if RealESRGAN_x4plus.safetensors exists under MODELS_DIR."""
     return (MODELS_DIR / "realesrgan" / UPSCALER_FILENAME).is_file()
+
+
+def is_video_fast_upscaler_cached() -> bool:
+    """Return True if realesr-general-x4v3.pth exists under MODELS_DIR."""
+    return (MODELS_DIR / "realesrgan" / VIDEO_FAST_MODEL_FILENAME).is_file()
 
 
 class ModelManager:
@@ -97,19 +103,19 @@ class ModelManager:
                 self._models["quality"] = ImageQualityScorer(devices=self.devices)
             return self._models["quality"]
 
-    def get_upscaler(self, device: torch.device | None = None) -> Any:
+    def get_upscaler(self, device: torch.device | None = None, variant: str = "quality") -> Any:
         dev = device or self.device
-        key = f"upscaler:{dev}"
+        key = f"upscaler:{variant}:{dev}"
         with self._lock:
             if key not in self._models:
                 from app.models.upscaler_model import Upscaler4K
 
-                self._models[key] = Upscaler4K(device=dev)
+                self._models[key] = Upscaler4K(device=dev, variant=variant)
             return self._models[key]
 
-    def get_upscalers(self) -> list[Any]:
-        """Return one Upscaler4K replica per available GPU for parallel batch upscaling."""
-        return [self.get_upscaler(dev) for dev in self.devices]
+    def get_upscalers(self, variant: str = "quality") -> list[Any]:
+        """Return one Upscaler4K replica per available GPU for parallel batch/video upscaling."""
+        return [self.get_upscaler(dev, variant=variant) for dev in self.devices]
 
     def get_system_status(self) -> dict[str, Any]:
         """Report local compute hardware, privacy mode, active job, and local model cache readiness."""
@@ -162,9 +168,15 @@ class ModelManager:
             },
             "upscaler_realesrgan": {
                 "model_id": UPSCALER_FILENAME,
-                "task": "4K Image Super-Resolution",
+                "task": "4K Image & Slow Video Restoration",
                 "cached": is_upscaler_cached(),
-                "loaded": any(k.startswith("upscaler:") for k in loaded_keys),
+                "loaded": any(k.startswith("upscaler:quality:") for k in loaded_keys),
+            },
+            "video_fast_realesrgan": {
+                "model_id": VIDEO_FAST_MODEL_FILENAME,
+                "task": "Fast 4K Video Super-Resolution",
+                "cached": is_video_fast_upscaler_cached(),
+                "loaded": any(k.startswith("upscaler:fast:") for k in loaded_keys),
             },
         }
         return {

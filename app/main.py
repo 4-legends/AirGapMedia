@@ -26,6 +26,7 @@ from app.services.duplicates import recluster_cached, scan_duplicates
 from app.services.jobs import JobBusyError, get_job_store
 from app.services.triage import scan_backup
 from app.services.upscale import upscale_folder, upscale_single_file, upscale_uploaded_bytes
+from app.services.video_upscale import is_video_file, upscale_video
 
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
@@ -83,6 +84,14 @@ class UpscalePathRequest(BaseModel):
     path: str
     mode: str = Field(default="4k", pattern="^(4k|4x)$")
     output_format: str = Field(default="png", pattern="^(png|jpg|jpeg|webp)$")
+    enhance_existing_4k: bool = False
+
+
+class UpscaleVideoRequest(BaseModel):
+    path: str
+    preset: str = Field(default="fast", pattern="^(fast|slow)$")
+    mode: str = Field(default="4k", pattern="^(4k|4x)$")
+    codec: str = Field(default="hevc_nvenc", pattern="^(hevc_nvenc|h264_nvenc|libx264)$")
     enhance_existing_4k: bool = False
 
 
@@ -218,6 +227,29 @@ async def api_upscale_path(req: UpscalePathRequest) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     raise HTTPException(status_code=400, detail=f"Path does not exist: {req.path}")
+
+
+@app.post("/api/upscale/video")
+async def api_upscale_video(req: UpscaleVideoRequest) -> dict[str, Any]:
+    target = Path(req.path).expanduser()
+    if not target.is_file():
+        raise HTTPException(status_code=400, detail=f"Video file does not exist: {req.path}")
+    resolved = target.resolve()
+    if not is_video_file(resolved):
+        raise HTTPException(status_code=400, detail=f"Unsupported video extension: {resolved.suffix}")
+    register_allowed_root(resolved.parent)
+    job = get_job_store().run_in_background(
+        "upscale_video",
+        lambda cb: upscale_video(
+            resolved,
+            preset=req.preset,
+            mode=req.mode,
+            codec=req.codec,
+            enhance_existing_4k=req.enhance_existing_4k,
+            progress_cb=cb,
+        ),
+    )
+    return {"mode": "video", **job}
 
 
 @app.get("/api/image")

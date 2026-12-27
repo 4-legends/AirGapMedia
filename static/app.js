@@ -104,9 +104,10 @@ async function refreshStatus() {
       ? `${gpuCount}× ${st.gpu.name} (${st.gpu.vram_free_mb || "?"} MB free)`
       : "CPU Mode";
     const modeTag = st.airgap_mode ? "AIRGAP OFFLINE" : "LOCAL";
+    const totalModels = Object.keys(st.models || {}).length;
     const cachedCount = Object.values(st.models || {}).filter((m) => m.cached).length;
     const busy = st.active_job ? ` · BUSY: ${st.active_job.kind} (${st.active_job.stage})` : "";
-    $("status-text").textContent = `${modeTag} · ${gpuName} · ${st.cpu_workers} CPU · ${cachedCount}/4 Models${busy}`;
+    $("status-text").textContent = `${modeTag} · ${gpuName} · ${st.cpu_workers} CPU · ${cachedCount}/${totalModels} Models${busy}`;
     document.querySelector("#status-badge .dot").style.background = st.active_job ? "var(--warn)" : "var(--good)";
   } catch (err) {
     $("status-text").textContent = "Status unavailable";
@@ -714,10 +715,22 @@ document.querySelectorAll(".mode-pill").forEach((pill) => {
     document.querySelectorAll(".mode-pill").forEach((p) => p.classList.remove("active"));
     pill.classList.add("active");
     state.upscaleMode = pill.dataset.mode;
+    const isVideo = state.upscaleMode === "video";
     $("up-upload-box").classList.toggle("hidden", state.upscaleMode !== "upload");
     $("up-path-box").classList.toggle("hidden", state.upscaleMode === "upload");
-    $("up-path-label").textContent = state.upscaleMode === "batch_folder" ? "Folder Path (outputs into <folder>/_upscaled_4k/)" : "Image File Path";
-    $("up-path-input").placeholder = state.upscaleMode === "batch_folder" ? "/path/to/photos" : "/path/to/photo.jpg";
+    $("up-format-field").classList.toggle("hidden", isVideo);
+    $("up-video-preset-field").classList.toggle("hidden", !isVideo);
+    $("up-video-codec-field").classList.toggle("hidden", !isVideo);
+    if (state.upscaleMode === "batch_folder") {
+      $("up-path-label").textContent = "Folder Path (outputs into <folder>/_upscaled_4k/)";
+      $("up-path-input").placeholder = "/path/to/photos";
+    } else if (isVideo) {
+      $("up-path-label").textContent = "Video File Path (outputs MP4 into <folder>/_upscaled_4k/)";
+      $("up-path-input").placeholder = "/path/to/old_video.mp4";
+    } else {
+      $("up-path-label").textContent = "Image File Path";
+      $("up-path-input").placeholder = "/path/to/photo.jpg";
+    }
   });
 });
 
@@ -734,6 +747,7 @@ $("up-run-btn").addEventListener("click", async () => {
   $("up-run-btn").disabled = true;
   $("up-single-result").classList.add("hidden");
   $("up-batch-result").classList.add("hidden");
+  $("up-video-result").classList.add("hidden");
 
   try {
     if (state.upscaleMode === "upload") {
@@ -748,6 +762,19 @@ $("up-run-btn").addEventListener("click", async () => {
       const data = await apiJson("/api/upscale/upload", { method: "POST", body: form });
       $("up-progress").classList.add("hidden");
       showSingleUpscale(data.result);
+    } else if (state.upscaleMode === "video") {
+      const targetPath = $("up-path-input").value.trim();
+      if (!targetPath) throw new Error("Enter a video file path");
+      const preset = $("up-video-preset").value;
+      const codec = $("up-video-codec").value;
+      const data = await apiJson("/api/upscale/video", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: targetPath, preset, mode, codec, enhance_existing_4k: enhance }),
+      });
+      const res = await pollJob(data.job_id, (j) => updateProgressUI("up", j));
+      $("up-progress").classList.add("hidden");
+      showVideoUpscale(res);
     } else {
       const targetPath = $("up-path-input").value.trim();
       if (!targetPath) throw new Error("Enter a file or folder path");
@@ -772,6 +799,23 @@ $("up-run-btn").addEventListener("click", async () => {
     $("up-run-btn").disabled = false;
   }
 });
+
+function showVideoUpscale(res) {
+  if (res.skipped) {
+    showToast(res.reason);
+    return;
+  }
+  $("up-video-result").classList.remove("hidden");
+  $("up-video-meta").innerHTML = `
+    <span>${res.input_width}&times;${res.input_height} &rarr; <strong>${res.output_width}&times;${res.output_height}</strong></span>
+    <span>Preset: <strong>${esc(res.preset)}</strong></span>
+    <span>Frames: <strong>${res.frames_processed}</strong> (${res.fps} fps)</span>
+    <span>Size: <strong>${formatBytes(res.output_bytes)}</strong></span>
+    <span>Time: <strong>${res.elapsed_sec}s</strong></span>
+  `;
+  $("up-video-download-link").href = `/api/download?path=${encodeURIComponent(res.output_path)}`;
+  $("up-video-path").textContent = `Saved to: ${res.output_path}`;
+}
 
 function showSingleUpscale(res) {
   if (res.skipped) {

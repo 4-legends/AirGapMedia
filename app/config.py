@@ -45,6 +45,16 @@ IMAGE_EXTENSIONS: frozenset[str] = frozenset({
     ".tiff",
 })
 
+VIDEO_EXTENSIONS: frozenset[str] = frozenset({
+    ".mp4",
+    ".mov",
+    ".m4v",
+    ".mkv",
+    ".avi",
+    ".webm",
+    ".3gp",
+})
+
 JUNK_DIR_NAMES: frozenset[str] = frozenset({
     ".thumbnails",
     ".thumbdata",
@@ -83,3 +93,7 @@ QUALITY_TECH_MODEL: str = "musiq"
 QUALITY_AVA_MODEL: str = "musiq-ava"
 UPSCALER_REPO_ID: str = "Comfy-Org/Real-ESRGAN"
 UPSCALER_FILENAME: str = "RealESRGAN_x4plus.safetensors"
+VIDEO_FAST_MODEL_FILENAME: str = "realesr-general-x4v3.pth"
+VIDEO_FAST_MODEL_URL: str = (
+    "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth"
+)

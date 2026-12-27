@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 import math
+import urllib.request
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 import torch
 from huggingface_hub import hf_hub_download
 from PIL import Image, ImageOps
 from spandrel import ImageModelDescriptor, ModelLoader
 
-from app.config import LOCAL_ONLY, MODELS_DIR, UPSCALER_FILENAME, UPSCALER_REPO_ID
+from app.config import (
+    LOCAL_ONLY,
+    MODELS_DIR,
+    UPSCALER_FILENAME,
+    UPSCALER_REPO_ID,
+    VIDEO_FAST_MODEL_FILENAME,
+    VIDEO_FAST_MODEL_URL,
+)
 
 
 def compute_target_size(
@@ -97,12 +106,16 @@ def tiled_upscale_tensor(
 
 
 class Upscaler4K:
-    """Super-resolution upscaler powered by RealESRGAN_x4plus loaded via spandrel."""
+    """Super-resolution upscaler loaded via spandrel ('quality'=RealESRGAN_x4plus, 'fast'=realesr-general-x4v3)."""
 
-    def __init__(self, device: torch.device | None = None) -> None:
+    def __init__(self, device: torch.device | None = None, variant: str = "quality") -> None:
+        if variant not in {"quality", "fast"}:
+            raise ValueError(f"Unsupported upscaler variant: {variant}")
+        self.variant = variant
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.weights_dir = MODELS_DIR / "realesrgan"
-        self.weights_path = self.weights_dir / UPSCALER_FILENAME
+        filename = VIDEO_FAST_MODEL_FILENAME if variant == "fast" else UPSCALER_FILENAME
+        self.weights_path = self.weights_dir / filename
 
         if not self.weights_path.is_file():
             if LOCAL_ONLY:
@@ -111,11 +124,16 @@ class Upscaler4K:
                     "Run `uv run python scripts/download_models.py` first."
                 )
             self.weights_dir.mkdir(parents=True, exist_ok=True)
-            hf_hub_download(
-                repo_id=UPSCALER_REPO_ID,
-                filename=UPSCALER_FILENAME,
-                local_dir=str(self.weights_dir),
-            )
+            if variant == "fast":
+                tmp_path = self.weights_path.with_suffix(".tmp")
+                urllib.request.urlretrieve(VIDEO_FAST_MODEL_URL, tmp_path)
+                tmp_path.replace(self.weights_path)
+            else:
+                hf_hub_download(
+                    repo_id=UPSCALER_REPO_ID,
+                    filename=UPSCALER_FILENAME,
+                    local_dir=str(self.weights_dir),
+                )
 
         descriptor = ModelLoader(device=self.device).load_from_file(self.weights_path)
         if not isinstance(descriptor, ImageModelDescriptor):
@@ -126,6 +144,55 @@ class Upscaler4K:
         self.use_half = self.device.type == "cuda"
         if self.use_half:
             self.model = self.model.half()
+
+    def upscale_rgb_frames(
+        self,
+        frames_rgb: list[np.ndarray],
+        target_size: tuple[int, int],
+    ) -> list[np.ndarray]:
+        """Upscale a batch of HxWx3 uint8 RGB frames and resize each to target_size (w, h)."""
+        if not frames_rgb:
+            return []
+        target_w, target_h = target_size
+        h, w = frames_rgb[0].shape[:2]
+
+        # Batched single-pass GPU path for small/old videos (<=512px) is dramatically faster.
+        if max(h, w) <= 512:
+            batch_np = np.stack(frames_rgb, axis=0)
+            tensor = torch.from_numpy(batch_np).to(self.device, non_blocking=True)
+            tensor = tensor.permute(0, 3, 1, 2).float().div_(255.0)
+            if self.use_half:
+                tensor = tensor.half()
+            with torch.inference_mode():
+                out = self.model(tensor).float().clamp(0.0, 1.0).mul_(255.0).round().byte()
+            out_np = out.permute(0, 2, 3, 1).cpu().numpy()
+            results: list[np.ndarray] = []
+            for frame in out_np:
+                if frame.shape[1] != target_w or frame.shape[0] != target_h:
+                    interp = cv2.INTER_AREA if frame.shape[1] > target_w else cv2.INTER_CUBIC
+                    frame = cv2.resize(frame, (target_w, target_h), interpolation=interp)
+                results.append(np.ascontiguousarray(frame))
+            return results
+
+        # Tiled inference for HD/1080p+ frames to keep VRAM bounded.
+        results = []
+        for frame_rgb in frames_rgb:
+            arr = np.asarray(frame_rgb, dtype=np.float32) / 255.0
+            tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(self.device, non_blocking=True)
+            up_tensor = tiled_upscale_tensor(
+                self.model,
+                tensor,
+                scale=self.scale,
+                tile_size=512,
+                tile_pad=32,
+                use_half=self.use_half,
+            )
+            frame = (up_tensor.squeeze(0).permute(1, 2, 0).numpy() * 255.0).round().clip(0, 255).astype(np.uint8)
+            if frame.shape[1] != target_w or frame.shape[0] != target_h:
+                interp = cv2.INTER_AREA if frame.shape[1] > target_w else cv2.INTER_CUBIC
+                frame = cv2.resize(frame, (target_w, target_h), interpolation=interp)
+            results.append(np.ascontiguousarray(frame))
+        return results
 
     def upscale_image(
         self,

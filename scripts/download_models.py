@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import urllib.request
 from pathlib import Path
 
 # Allow running directly as `uv run python scripts/download_models.py`.
@@ -24,6 +25,8 @@ from app.config import (
     TRIAGE_MODEL_ID,
     UPSCALER_FILENAME,
     UPSCALER_REPO_ID,
+    VIDEO_FAST_MODEL_FILENAME,
+    VIDEO_FAST_MODEL_URL,
 )
 from app.models.manager import get_model_manager
 
@@ -47,13 +50,21 @@ def main() -> int:
 
     realesrgan_dir = MODELS_DIR / "realesrgan"
     realesrgan_dir.mkdir(parents=True, exist_ok=True)
-    print(f"[4/4] Downloading 4K upscaler weights: {UPSCALER_REPO_ID}/{UPSCALER_FILENAME}")
+    print(f"[4/5] Downloading 4K upscaler weights: {UPSCALER_REPO_ID}/{UPSCALER_FILENAME}")
     weights_path = hf_hub_download(
         repo_id=UPSCALER_REPO_ID,
         filename=UPSCALER_FILENAME,
         local_dir=str(realesrgan_dir),
     )
     ModelLoader(device="cpu").load_from_file(Path(weights_path))
+
+    fast_path = realesrgan_dir / VIDEO_FAST_MODEL_FILENAME
+    print(f"[5/5] Downloading fast 4K video model: {VIDEO_FAST_MODEL_FILENAME}")
+    if not fast_path.is_file():
+        tmp = fast_path.with_suffix(".tmp")
+        urllib.request.urlretrieve(VIDEO_FAST_MODEL_URL, tmp)
+        tmp.replace(fast_path)
+    ModelLoader(device="cpu").load_from_file(fast_path)
 
     status = get_model_manager().get_system_status()
     print("\nCache verification:")

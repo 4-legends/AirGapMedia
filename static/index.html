@@ -162,6 +162,7 @@
           <button class="mode-pill active" data-mode="upload" type="button">Single Upload</button>
           <button class="mode-pill" data-mode="single_path" type="button">Single File Path</button>
           <button class="mode-pill" data-mode="batch_folder" type="button">Batch Folder</button>
+          <button class="mode-pill" data-mode="video" type="button">Video to 4K</button>
         </div>
 
         <div id="up-upload-box" class="dropzone">
@@ -169,7 +170,7 @@
           <p id="up-file-label">Drop or select an image (JPG, PNG, WebP, HEIC)</p>
         </div>
 
-        <div id="up-path-box" class="field hidden">
+        <div id="up-path-box" class="field hidden" style="margin-top: 12px;">
           <label id="up-path-label" for="up-path-input">Image File Path</label>
           <input id="up-path-input" type="text" placeholder="/path/to/photo.jpg" />
         </div>
@@ -182,7 +183,7 @@
               <option value="4x">Native 4x Scale</option>
             </select>
           </div>
-          <div class="field">
+          <div id="up-format-field" class="field">
             <label for="up-format">Output Format</label>
             <select id="up-format">
               <option value="png" selected>PNG (Lossless)</option>
@@ -190,9 +191,24 @@
               <option value="webp">WebP (Quality 95)</option>
             </select>
           </div>
+          <div id="up-video-preset-field" class="field hidden">
+            <label for="up-video-preset">Video Approach</label>
+            <select id="up-video-preset">
+              <option value="fast" selected>Fast — Modern Phone Video (realesr-general-x4v3)</option>
+              <option value="slow">Slow — Old Video Restoration (RealESRGAN_x4plus + temporal denoise)</option>
+            </select>
+          </div>
+          <div id="up-video-codec-field" class="field hidden">
+            <label for="up-video-codec">Video Codec</label>
+            <select id="up-video-codec">
+              <option value="hevc_nvenc" selected>HEVC / H.265 (NVENC GPU)</option>
+              <option value="h264_nvenc">H.264 (NVENC GPU)</option>
+              <option value="libx264">H.264 (CPU libx264)</option>
+            </select>
+          </div>
           <label class="checkbox-field">
             <input id="up-enhance-4k" type="checkbox" checked />
-            <span>Enhance images already &ge; 4K</span>
+            <span>Enhance files already &ge; 4K</span>
           </label>
           <button id="up-run-btn" class="btn btn-primary" type="button">Upscale to 4K</button>
         </div>
@@ -222,6 +238,14 @@
           <span class="compare-label label-left">Original</span>
           <span class="compare-label label-right">4K Upscaled</span>
         </div>
+      </div>
+
+      <div id="up-video-result" class="card hidden">
+        <div class="row spread wrap">
+          <div id="up-video-meta" class="summary-inline"></div>
+          <a id="up-video-download-link" class="btn btn-primary btn-sm" href="#" download>Download 4K Video</a>
+        </div>
+        <p id="up-video-path" class="muted" style="margin: 10px 0 0; font-size: 12px;"></p>
       </div>
 
       <div id="up-batch-result" class="card hidden">

@@ -26,6 +26,7 @@ def test_status_reports_local_privacy_and_models() -> None:
         "dedup_dinov2",
         "quality_musiq",
         "upscaler_realesrgan",
+        "video_fast_realesrgan",
     }
 
 
