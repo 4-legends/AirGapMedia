@@ -17,6 +17,7 @@ from app.media import is_image_file, iter_files, probe_image
 from app.models.dedup_model import cluster_embeddings
 from app.models.manager import ModelManager, get_model_manager
 from app.models.quality_model import rank_duplicate_group
+from app.services.jobs import JobCancelledError
 
 _CACHE_LOCK = threading.Lock()
 _EMBEDDING_CACHE: dict[str, dict[str, Any]] = {}
@@ -75,16 +76,20 @@ def _score_and_rank_clusters(
     needed_indices = sorted({idx for group in raw_clusters for idx, _ in group if paths[idx] not in cached_scores})
 
     if needed_indices:
+        cancel_event = getattr(progress_cb, "cancel_event", None)
         manager.unload_all(except_key="quality")
         scorer = manager.get_quality_scorer()
         needed_paths = [paths[idx] for idx in needed_indices]
+
+        def _q_progress(done: int, tot: int) -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("Stopped by user")
+            if progress_cb is not None:
+                progress_cb(stage="Scoring duplicate photos (MUSIQ + AVA)", current=done, total=tot)
+
         scored = scorer.score_paths(
             needed_paths,
-            progress_cb=(
-                (lambda done, tot: progress_cb(stage="Scoring duplicate photos (MUSIQ + AVA)", current=done, total=tot))
-                if progress_cb is not None
-                else None
-            ),
+            progress_cb=_q_progress if (progress_cb is not None or cancel_event is not None) else None,
         )
         for idx in needed_indices:
             p = paths[idx]
@@ -173,8 +178,15 @@ def scan_duplicates(
         raise ValueError(f"Directory does not exist: {root}")
 
     mgr = manager or get_model_manager()
-    if progress_cb is not None:
-        progress_cb(stage="Collecting images", current=0, total=0)
+    cancel_event = getattr(progress_cb, "cancel_event", None)
+
+    def _report(stage: str, current: int = 0, total: int = 0) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("Stopped by user")
+        if progress_cb is not None:
+            progress_cb(stage=stage, current=current, total=total)
+
+    _report("Collecting images", 0, 0)
 
     all_images = [p for p in iter_files(root, skip_junk_dirs=True) if is_image_file(p)]
     readable_paths: list[Path] = []
@@ -184,8 +196,8 @@ def scan_duplicates(
             if dims is not None:
                 readable_paths.append(p)
                 dims_map[p] = dims
-            if progress_cb is not None and (idx % 200 == 0 or idx == len(all_images)):
-                progress_cb(stage="Checking image integrity", current=idx, total=len(all_images))
+            if idx % 200 == 0 or idx == len(all_images):
+                _report("Checking image integrity", idx, len(all_images))
 
     if len(readable_paths) < 2:
         entry = {
@@ -203,21 +215,15 @@ def scan_duplicates(
 
     mgr.unload_all(except_key="dedup")
     embedder = mgr.get_dedup_embedder()
-    if progress_cb is not None:
-        progress_cb(stage="Extracting DINOv2 embeddings (all GPUs)", current=0, total=len(readable_paths))
+    _report("Extracting DINOv2 embeddings (all GPUs)", 0, len(readable_paths))
 
     valid_paths, embeddings = embedder.embed_paths(
         readable_paths,
         batch_size=64,
-        progress_cb=(
-            (lambda done, tot: progress_cb(stage="Extracting DINOv2 embeddings (all GPUs)", current=done, total=tot))
-            if progress_cb is not None
-            else None
-        ),
+        progress_cb=lambda done, tot: _report("Extracting DINOv2 embeddings (all GPUs)", done, tot),
     )
 
-    if progress_cb is not None:
-        progress_cb(stage="Hashing files", current=0, total=len(valid_paths))
+    _report("Hashing files", 0, len(valid_paths))
     entry = {
         "root_dir": str(root),
         "paths": valid_paths,

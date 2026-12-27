@@ -26,6 +26,7 @@
         <span class="dot"></span>
         <span id="status-text">Checking GPU...</span>
       </div>
+      <button id="global-stop-btn" class="btn btn-danger btn-sm hidden" type="button">Stop Task</button>
       <button id="open-quarantine-btn" class="btn btn-secondary" type="button">
         _quarantine Manager
       </button>
@@ -65,7 +66,10 @@
         <div id="triage-progress" class="progress-wrap hidden">
           <div class="progress-meta">
             <span id="triage-stage">Scanning...</span>
-            <span id="triage-count"></span>
+            <div class="actions-row">
+              <span id="triage-count"></span>
+              <button id="triage-stop-btn" class="btn btn-danger btn-sm stop-job-btn" type="button">Stop</button>
+            </div>
           </div>
           <div class="progress-bar"><div id="triage-bar" class="progress-fill"></div></div>
         </div>
@@ -124,7 +128,10 @@
         <div id="dup-progress" class="progress-wrap hidden">
           <div class="progress-meta">
             <span id="dup-stage">Analyzing...</span>
-            <span id="dup-count"></span>
+            <div class="actions-row">
+              <span id="dup-count"></span>
+              <button id="dup-stop-btn" class="btn btn-danger btn-sm stop-job-btn" type="button">Stop</button>
+            </div>
           </div>
           <div class="progress-bar"><div id="dup-bar" class="progress-fill"></div></div>
         </div>
@@ -223,7 +230,10 @@
         <div id="up-progress" class="progress-wrap hidden">
           <div class="progress-meta">
             <span id="up-stage">Upscaling...</span>
-            <span id="up-count"></span>
+            <div class="actions-row">
+              <span id="up-count"></span>
+              <button id="up-stop-btn" class="btn btn-danger btn-sm stop-job-btn" type="button">Stop</button>
+            </div>
           </div>
           <div class="progress-bar"><div id="up-bar" class="progress-fill"></div></div>
         </div>

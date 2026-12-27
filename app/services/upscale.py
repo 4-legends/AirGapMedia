@@ -160,6 +160,7 @@ def upscale_folder(
     mgr = manager or get_model_manager()
     mgr.unload_all(except_key=f"upscaler:{variant}:")
     upscalers = mgr.get_upscalers(variant=variant)
+    cancel_event = getattr(progress_cb, "cancel_event", None)
     results: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     lock = threading.Lock()
@@ -169,6 +170,8 @@ def upscale_folder(
     def _worker(upscaler: Any, shard: list[Path]) -> None:
         nonlocal done
         for src in shard:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             rel = src.relative_to(root)
             dest = (out_root / rel).with_suffix(ext)
             if dest.resolve() == src.resolve():
@@ -216,6 +219,7 @@ def upscale_folder(
         "upscaled_count": upscaled_count,
         "skipped_count": skipped_count,
         "error_count": len(errors),
+        "cancelled": bool(cancel_event is not None and cancel_event.is_set()),
         "elapsed_sec": round(time.perf_counter() - t0, 2),
         "results": results,
         "errors": errors,

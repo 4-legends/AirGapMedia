@@ -4,6 +4,7 @@ const TRIAGE_PAGE_SIZE = 100;
 const DUP_PAGE_SIZE = 25;
 
 const state = {
+  activeJobId: null,
   triageData: null,
   triageFilter: "all",
   triagePage: 1,
@@ -65,13 +66,47 @@ async function apiJson(url, opts = {}) {
   return data;
 }
 
+async function requestStopJob(jobId = null) {
+  const target = jobId || state.activeJobId;
+  const url = target ? `/api/jobs/${encodeURIComponent(target)}/cancel` : "/api/jobs/cancel";
+  document.querySelectorAll(".stop-job-btn, #global-stop-btn").forEach((b) => {
+    b.disabled = true;
+    b.textContent = "Stopping...";
+  });
+  try {
+    await apiJson(url, { method: "POST" });
+    showToast("Stopping after current item...");
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+document.querySelectorAll(".stop-job-btn").forEach((btn) => {
+  btn.addEventListener("click", () => requestStopJob());
+});
+$("global-stop-btn").addEventListener("click", () => requestStopJob());
+
 async function pollJob(jobId, onProgress) {
-  while (true) {
-    const job = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`);
-    if (onProgress) onProgress(job);
-    if (job.status === "done") return job.result;
-    if (job.status === "error") throw new Error(job.error || "Background job failed");
-    await new Promise((r) => setTimeout(r, 400));
+  state.activeJobId = jobId;
+  document.querySelectorAll(".stop-job-btn").forEach((b) => {
+    b.disabled = false;
+    b.textContent = "Stop";
+  });
+  try {
+    while (true) {
+      const job = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`);
+      if (onProgress) onProgress(job);
+      if (job.status === "done") return job.result;
+      if (job.status === "cancelled") {
+        showToast("Stopped by user");
+        return job.result || null;
+      }
+      if (job.status === "error") throw new Error(job.error || "Background job failed");
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  } finally {
+    if (state.activeJobId === jobId) state.activeJobId = null;
+    refreshStatus();
   }
 }
 
@@ -83,6 +118,11 @@ function updateProgressUI(prefix, job) {
   $(`${prefix}-count`).textContent = total > 0 ? `${current} / ${total}` : "";
   const pct = total > 0 ? Math.min(100, Math.round((current / total) * 100)) : 25;
   $(`${prefix}-bar`).style.width = `${pct}%`;
+  const stopBtn = $(`${prefix}-stop-btn`);
+  if (stopBtn) {
+    stopBtn.disabled = Boolean(job.cancel_requested);
+    stopBtn.textContent = job.cancel_requested ? "Stopping..." : "Stop";
+  }
 }
 
 function imageUrl(path, thumb = 1) {
@@ -109,6 +149,14 @@ async function refreshStatus() {
     const busy = st.active_job ? ` · BUSY: ${st.active_job.kind} (${st.active_job.stage})` : "";
     $("status-text").textContent = `${modeTag} · ${gpuName} · ${st.cpu_workers} CPU · ${cachedCount}/${totalModels} Models${busy}`;
     document.querySelector("#status-badge .dot").style.background = st.active_job ? "var(--warn)" : "var(--good)";
+    const globalStop = $("global-stop-btn");
+    if (st.active_job) {
+      globalStop.classList.remove("hidden");
+      globalStop.disabled = Boolean(st.active_job.cancel_requested);
+      globalStop.textContent = st.active_job.cancel_requested ? "Stopping..." : "Stop Task";
+    } else {
+      globalStop.classList.add("hidden");
+    }
   } catch (err) {
     $("status-text").textContent = "Status unavailable";
   }
@@ -157,6 +205,7 @@ $("triage-scan-btn").addEventListener("click", async () => {
     });
     const result = await pollJob(job.job_id, (j) => updateProgressUI("triage", j));
     $("triage-progress").classList.add("hidden");
+    if (!result) return;
     state.triageData = result;
     state.triageFilter = "all";
     state.triagePage = 1;
@@ -396,6 +445,7 @@ $("dup-scan-btn").addEventListener("click", async () => {
     });
     const result = await pollJob(job.job_id, (j) => updateProgressUI("dup", j));
     $("dup-progress").classList.add("hidden");
+    if (!result) return;
     loadDuplicateResult(result);
     $("dup-recluster-btn").disabled = false;
     $("q-root-input").value = result.root_dir;
@@ -790,7 +840,7 @@ $("up-run-btn").addEventListener("click", async () => {
       });
       const res = await pollJob(data.job_id, (j) => updateProgressUI("up", j));
       $("up-progress").classList.add("hidden");
-      showVideoUpscale(res);
+      if (res) showVideoUpscale(res);
     } else {
       const targetPath = $("up-path-input").value.trim();
       if (!targetPath) throw new Error("Enter a file or folder path");
@@ -802,7 +852,7 @@ $("up-run-btn").addEventListener("click", async () => {
       if (data.mode === "batch") {
         const res = await pollJob(data.job_id, (j) => updateProgressUI("up", j));
         $("up-progress").classList.add("hidden");
-        showBatchUpscale(res);
+        if (res) showBatchUpscale(res);
       } else {
         $("up-progress").classList.add("hidden");
         showSingleUpscale(data.result);

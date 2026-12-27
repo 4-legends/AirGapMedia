@@ -18,6 +18,7 @@ import numpy as np
 from app.config import OUTPUTS_DIR, UPSCALED_DIR_NAME, VIDEO_EXTENSIONS
 from app.models.manager import ModelManager, get_model_manager
 from app.models.upscaler_model import compute_target_size
+from app.services.jobs import JobCancelledError
 
 _MP4_COPYABLE_AUDIO = frozenset({"aac", "mp3", "ac3", "eac3", "opus", "alac", "flac"})
 
@@ -259,6 +260,7 @@ def upscale_video(
     per_gpu_batch = 8 if max(in_w, in_h) <= 512 else 4
     chunk_limit = per_gpu_batch * len(upscalers)
     est_frames = meta["est_frames"]
+    cancel_event = getattr(progress_cb, "cancel_event", None)
     frames_done = 0
     t0 = time.perf_counter()
 
@@ -271,6 +273,8 @@ def upscale_video(
         assert dec_proc.stdout is not None and enc_proc.stdin is not None
         with ThreadPoolExecutor(max_workers=len(upscalers)) as pool:
             while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise JobCancelledError("Stopped by user")
                 raw_frames: list[np.ndarray] = []
                 for _ in range(chunk_limit):
                     buf = dec_proc.stdout.read(frame_bytes)

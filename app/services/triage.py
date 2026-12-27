@@ -19,6 +19,7 @@ from app.config import (
 )
 from app.media import is_image_file, iter_files, probe_image
 from app.models.manager import ModelManager, get_model_manager
+from app.services.jobs import JobCancelledError
 
 _COPY_NAME_RE = re.compile(r"(?:\(\d+\)|copy|duplicate|_\d+)$", re.IGNORECASE)
 
@@ -88,7 +89,11 @@ def scan_backup(
     if not root.is_dir():
         raise ValueError(f"Directory does not exist: {root}")
 
+    cancel_event = getattr(progress_cb, "cancel_event", None)
+
     def _report(stage: str, current: int = 0, total: int = 0) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("Stopped by user")
         if progress_cb is not None:
             progress_cb(stage=stage, current=current, total=total)
 
