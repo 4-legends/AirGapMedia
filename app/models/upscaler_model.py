@@ -15,6 +15,8 @@ from PIL import Image, ImageOps
 from spandrel import ImageModelDescriptor, ModelLoader
 
 from app.config import (
+    DEBLUR_FILENAME,
+    DEBLUR_REPO_ID,
     LOCAL_ONLY,
     MODELS_DIR,
     UPSCALER_FILENAME,
@@ -22,6 +24,7 @@ from app.config import (
     VIDEO_FAST_MODEL_FILENAME,
     VIDEO_FAST_MODEL_URL,
 )
+from app.models.triage_model import compute_image_diagnostics
 
 
 def compute_target_size(
@@ -30,9 +33,11 @@ def compute_target_size(
     mode: str = "4k",
     target_long_edge: int = 3840,
 ) -> tuple[int, int]:
-    """Compute aspect-ratio-preserving target dimensions for '4k' or '4x' mode."""
+    """Compute aspect-ratio-preserving target dimensions for '4k', '4x', or '1x' mode."""
     if width <= 0 or height <= 0:
         raise ValueError(f"Invalid image dimensions: {width}x{height}")
+    if mode == "1x":
+        return (width, height)
     if mode == "4x":
         return (width * 4, height * 4)
     scale = target_long_edge / float(max(width, height))
@@ -106,15 +111,19 @@ def tiled_upscale_tensor(
 
 
 class Upscaler4K:
-    """Super-resolution upscaler loaded via spandrel ('quality'=RealESRGAN_x4plus, 'fast'=realesr-general-x4v3)."""
+    """Restoration & super-resolution loader via spandrel ('quality'=RealESRGAN_x4plus, 'fast'=realesr-general-x4v3, 'deblur'=1x_DeBLR)."""
 
     def __init__(self, device: torch.device | None = None, variant: str = "quality") -> None:
-        if variant not in {"quality", "fast"}:
+        if variant not in {"quality", "fast", "deblur"}:
             raise ValueError(f"Unsupported upscaler variant: {variant}")
         self.variant = variant
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.weights_dir = MODELS_DIR / "realesrgan"
-        filename = VIDEO_FAST_MODEL_FILENAME if variant == "fast" else UPSCALER_FILENAME
+        if variant == "deblur":
+            self.weights_dir = MODELS_DIR / "deblur"
+            filename = DEBLUR_FILENAME
+        else:
+            self.weights_dir = MODELS_DIR / "realesrgan"
+            filename = VIDEO_FAST_MODEL_FILENAME if variant == "fast" else UPSCALER_FILENAME
         self.weights_path = self.weights_dir / filename
 
         if not self.weights_path.is_file():
@@ -128,6 +137,12 @@ class Upscaler4K:
                 tmp_path = self.weights_path.with_suffix(".tmp")
                 urllib.request.urlretrieve(VIDEO_FAST_MODEL_URL, tmp_path)
                 tmp_path.replace(self.weights_path)
+            elif variant == "deblur":
+                hf_hub_download(
+                    repo_id=DEBLUR_REPO_ID,
+                    filename=DEBLUR_FILENAME,
+                    local_dir=str(self.weights_dir),
+                )
             else:
                 hf_hub_download(
                     repo_id=UPSCALER_REPO_ID,
@@ -252,6 +267,9 @@ class Upscaler4K:
             save_kwargs = {"quality": 95, "method": 4}
         result.save(out_resolved, format=fmt, **save_kwargs)
 
+        sharp_before = compute_image_diagnostics(rgb)["sharpness"]
+        sharp_after = compute_image_diagnostics(result.convert("RGB"))["sharpness"]
+
         return {
             "input_path": str(in_resolved),
             "output_path": str(out_resolved),
@@ -260,6 +278,9 @@ class Upscaler4K:
             "output_width": target_w,
             "output_height": target_h,
             "output_bytes": out_resolved.stat().st_size,
+            "sharpness_before": sharp_before,
+            "sharpness_after": sharp_after,
             "mode": mode,
+            "variant": getattr(self, "variant", "quality"),
             "format": fmt,
         }

@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from app.config import OUTPUTS_DIR, UPSCALED_DIR_NAME
+from app.config import DEBLURRED_DIR_NAME, OUTPUTS_DIR, UPSCALED_DIR_NAME
 from app.media import is_image_file, iter_files, probe_image
 from app.models.manager import ModelManager, get_model_manager
 
@@ -48,8 +48,9 @@ def upscale_single_file(
     enhance_existing_4k: bool = True,
     manager: ModelManager | None = None,
     upscaler: Any | None = None,
+    variant: str = "quality",
 ) -> dict[str, Any]:
-    """Upscale one image file via RealESRGAN_x4plus without overwriting the original."""
+    """Upscale or deblur one image file via spandrel without overwriting the original."""
     src = Path(input_path).resolve()
     if not src.is_file():
         raise FileNotFoundError(f"Input image not found: {src}")
@@ -59,16 +60,18 @@ def upscale_single_file(
         raise ValueError(f"File is corrupt or not a supported image: {src}")
     orig_w, orig_h = dims
 
+    is_deblur = variant == "deblur"
+    effective_mode = "1x" if is_deblur else mode
     ext = _resolve_ext(output_format)
-    suffix_tag = "4x" if mode == "4x" else "4k"
+    suffix_tag = "deblurred" if is_deblur else ("4x" if effective_mode == "4x" else "4k")
     if output_path is None:
-        dest_dir = OUTPUTS_DIR / "upscaled_4k"
+        dest_dir = OUTPUTS_DIR / ("deblurred" if is_deblur else "upscaled_4k")
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest = _unique_output_path(dest_dir / f"{src.stem}_{suffix_tag}{ext}")
     else:
         dest = Path(output_path).resolve()
 
-    if not enhance_existing_4k and max(orig_w, orig_h) >= 3840:
+    if not is_deblur and not enhance_existing_4k and max(orig_w, orig_h) >= 3840:
         return {
             "input_path": str(src),
             "output_path": None,
@@ -83,14 +86,14 @@ def upscale_single_file(
 
     mgr = manager or get_model_manager()
     if upscaler is None:
-        mgr.unload_all(except_key="upscaler")
-        upscaler = mgr.get_upscaler()
+        mgr.unload_all(except_key=f"upscaler:{variant}:")
+        upscaler = mgr.get_upscaler(variant=variant)
 
     t0 = time.perf_counter()
     res = upscaler.upscale_image(
         src,
         dest,
-        mode=mode,
+        mode=effective_mode,
         target_long_edge=3840,
         output_format=output_format,
     )
@@ -106,8 +109,9 @@ def upscale_uploaded_bytes(
     output_format: str = "png",
     enhance_existing_4k: bool = True,
     manager: ModelManager | None = None,
+    variant: str = "quality",
 ) -> dict[str, Any]:
-    """Persist uploaded image bytes under OUTPUTS_DIR/uploads and return 4K upscale metadata."""
+    """Persist uploaded image bytes under OUTPUTS_DIR/uploads and return upscale/deblur metadata."""
     safe_name = Path(filename or "upload.png").name
     uploads_dir = OUTPUTS_DIR / "uploads"
     uploads_dir.mkdir(parents=True, exist_ok=True)
@@ -124,6 +128,7 @@ def upscale_uploaded_bytes(
         output_format=output_format,
         enhance_existing_4k=enhance_existing_4k,
         manager=manager,
+        variant=variant,
     )
 
 
@@ -134,24 +139,27 @@ def upscale_folder(
     enhance_existing_4k: bool = False,
     progress_cb: Callable[..., None] | None = None,
     manager: ModelManager | None = None,
+    variant: str = "quality",
 ) -> dict[str, Any]:
-    """Batch upscale all images inside folder_path into <folder_path>/_upscaled_4k/."""
+    """Batch upscale or deblur all images inside folder_path into _upscaled_4k/ or _deblurred/."""
     root = Path(folder_path).resolve()
     if not root.is_dir():
         raise ValueError(f"Directory does not exist: {root}")
 
+    is_deblur = variant == "deblur"
     ext = _resolve_ext(output_format)
-    out_root = root / UPSCALED_DIR_NAME
+    out_root = root / (DEBLURRED_DIR_NAME if is_deblur else UPSCALED_DIR_NAME)
     out_root.mkdir(parents=True, exist_ok=True)
 
     image_files = [p for p in iter_files(root, skip_junk_dirs=True) if is_image_file(p)]
     total = len(image_files)
+    stage_label = "Fixing blurry images" if is_deblur else "Upscaling images to 4K"
     if progress_cb is not None:
-        progress_cb(stage="Upscaling images to 4K", current=0, total=total)
+        progress_cb(stage=stage_label, current=0, total=total)
 
     mgr = manager or get_model_manager()
-    mgr.unload_all(except_key="upscaler")
-    upscalers = mgr.get_upscalers()
+    mgr.unload_all(except_key=f"upscaler:{variant}:")
+    upscalers = mgr.get_upscalers(variant=variant)
     results: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     lock = threading.Lock()
@@ -164,7 +172,7 @@ def upscale_folder(
             rel = src.relative_to(root)
             dest = (out_root / rel).with_suffix(ext)
             if dest.resolve() == src.resolve():
-                dest = dest.with_name(f"{dest.stem}_4k{dest.suffix}")
+                dest = dest.with_name(f"{dest.stem}_{'deblurred' if is_deblur else '4k'}{dest.suffix}")
             res: dict[str, Any] | None = None
             err: dict[str, str] | None = None
             try:
@@ -176,6 +184,7 @@ def upscale_folder(
                     enhance_existing_4k=enhance_existing_4k,
                     manager=mgr,
                     upscaler=upscaler,
+                    variant=variant,
                 )
             except Exception as exc:
                 err = {"path": str(src), "error": str(exc)}
@@ -187,7 +196,7 @@ def upscale_folder(
                 done += 1
                 cur = done
             if progress_cb is not None:
-                progress_cb(stage=f"Upscaling images to 4K ({len(upscalers)} GPU)", current=cur, total=total)
+                progress_cb(stage=f"{stage_label} ({len(upscalers)} GPU)", current=cur, total=total)
 
     # One worker thread per GPU, each with its own RealESRGAN replica.
     shards = [image_files[i :: len(upscalers)] for i in range(len(upscalers))]

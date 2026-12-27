@@ -709,30 +709,42 @@ $("quarantine-dups-btn").addEventListener("click", async () => {
   }
 });
 
-// --- TAB 3: 4K UPSCALER ---
+// --- TAB 3: 4K UPSCALER & DEBLUR ---
+function syncUpscalerControls() {
+  const isVideo = state.upscaleMode === "video";
+  const isDeblur = !isVideo && $("up-image-variant").value === "deblur";
+  $("up-upload-box").classList.toggle("hidden", state.upscaleMode !== "upload");
+  $("up-path-box").classList.toggle("hidden", state.upscaleMode === "upload");
+  $("up-image-task-field").classList.toggle("hidden", isVideo);
+  $("up-target-mode-field").classList.toggle("hidden", isDeblur);
+  $("up-enhance-4k-field").classList.toggle("hidden", isDeblur);
+  $("up-format-field").classList.toggle("hidden", isVideo);
+  $("up-video-preset-field").classList.toggle("hidden", !isVideo);
+  $("up-video-codec-field").classList.toggle("hidden", !isVideo);
+  $("up-run-btn").textContent = isDeblur ? "Fix Blurry Image" : "Upscale to 4K";
+
+  if (state.upscaleMode === "batch_folder") {
+    const outSub = isDeblur ? "_deblurred" : "_upscaled_4k";
+    $("up-path-label").textContent = `Folder Path (outputs into <folder>/${outSub}/)`;
+    $("up-path-input").placeholder = "/path/to/photos";
+  } else if (isVideo) {
+    $("up-path-label").textContent = "Video File Path (outputs MP4 into <folder>/_upscaled_4k/)";
+    $("up-path-input").placeholder = "/path/to/old_video.mp4";
+  } else {
+    $("up-path-label").textContent = "Image File Path";
+    $("up-path-input").placeholder = "/path/to/photo.jpg";
+  }
+}
+
 document.querySelectorAll(".mode-pill").forEach((pill) => {
   pill.addEventListener("click", () => {
     document.querySelectorAll(".mode-pill").forEach((p) => p.classList.remove("active"));
     pill.classList.add("active");
     state.upscaleMode = pill.dataset.mode;
-    const isVideo = state.upscaleMode === "video";
-    $("up-upload-box").classList.toggle("hidden", state.upscaleMode !== "upload");
-    $("up-path-box").classList.toggle("hidden", state.upscaleMode === "upload");
-    $("up-format-field").classList.toggle("hidden", isVideo);
-    $("up-video-preset-field").classList.toggle("hidden", !isVideo);
-    $("up-video-codec-field").classList.toggle("hidden", !isVideo);
-    if (state.upscaleMode === "batch_folder") {
-      $("up-path-label").textContent = "Folder Path (outputs into <folder>/_upscaled_4k/)";
-      $("up-path-input").placeholder = "/path/to/photos";
-    } else if (isVideo) {
-      $("up-path-label").textContent = "Video File Path (outputs MP4 into <folder>/_upscaled_4k/)";
-      $("up-path-input").placeholder = "/path/to/old_video.mp4";
-    } else {
-      $("up-path-label").textContent = "Image File Path";
-      $("up-path-input").placeholder = "/path/to/photo.jpg";
-    }
+    syncUpscalerControls();
   });
 });
+$("up-image-variant").addEventListener("change", syncUpscalerControls);
 
 $("up-file-input").addEventListener("change", (e) => {
   const f = e.target.files?.[0];
@@ -740,9 +752,11 @@ $("up-file-input").addEventListener("change", (e) => {
 });
 
 $("up-run-btn").addEventListener("click", async () => {
-  const mode = $("up-target-mode").value;
+  const variant = $("up-image-variant").value;
+  const isDeblur = state.upscaleMode !== "video" && variant === "deblur";
+  const mode = isDeblur ? "1x" : $("up-target-mode").value;
   const outputFormat = $("up-format").value;
-  const enhance = $("up-enhance-4k").checked;
+  const enhance = isDeblur ? true : $("up-enhance-4k").checked;
 
   $("up-run-btn").disabled = true;
   $("up-single-result").classList.add("hidden");
@@ -758,7 +772,9 @@ $("up-run-btn").addEventListener("click", async () => {
       form.append("mode", mode);
       form.append("output_format", outputFormat);
       form.append("enhance_existing_4k", String(enhance));
-      updateProgressUI("up", { stage: "Upscaling with RealESRGAN_x4plus on GPU...", current: 0, total: 1 });
+      form.append("variant", variant);
+      const stageMsg = isDeblur ? "Fixing blur with 1x_DeBLR on GPU..." : "Upscaling with RealESRGAN_x4plus on GPU...";
+      updateProgressUI("up", { stage: stageMsg, current: 0, total: 1 });
       const data = await apiJson("/api/upscale/upload", { method: "POST", body: form });
       $("up-progress").classList.add("hidden");
       showSingleUpscale(data.result);
@@ -781,7 +797,7 @@ $("up-run-btn").addEventListener("click", async () => {
       const data = await apiJson("/api/upscale/path", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: targetPath, mode, output_format: outputFormat, enhance_existing_4k: enhance }),
+        body: JSON.stringify({ path: targetPath, mode, output_format: outputFormat, enhance_existing_4k: enhance, variant }),
       });
       if (data.mode === "batch") {
         const res = await pollJob(data.job_id, (j) => updateProgressUI("up", j));
@@ -822,13 +838,20 @@ function showSingleUpscale(res) {
     showToast(res.reason);
     return;
   }
+  const isDeblur = res.variant === "deblur";
   $("up-single-result").classList.remove("hidden");
+  const sharpHtml = res.sharpness_before !== undefined
+    ? `<span>Sharpness: ${res.sharpness_before} &rarr; <strong>${res.sharpness_after}</strong></span>`
+    : "";
   $("up-single-meta").innerHTML = `
     <span>${res.input_width}&times;${res.input_height} &rarr; <strong>${res.output_width}&times;${res.output_height}</strong></span>
+    ${sharpHtml}
     <span>Size: <strong>${formatBytes(res.output_bytes)}</strong></span>
     <span>Time: <strong>${res.elapsed_sec}s</strong></span>
   `;
+  $("up-download-link").textContent = isDeblur ? "Download Deblurred Image" : "Download 4K Image";
   $("up-download-link").href = `/api/download?path=${encodeURIComponent(res.output_path)}`;
+  $("compare-after-label").textContent = isDeblur ? "Deblurred" : "4K Upscaled";
   $("compare-before").src = imageUrl(res.input_path, 0);
   $("compare-after").src = imageUrl(res.output_path, 0);
   setCompareSplit(50);

@@ -17,6 +17,7 @@ def test_compute_target_size_aspect_ratio() -> None:
     assert compute_target_size(640, 480, mode="4k", target_long_edge=3840) == (3840, 2880)
     assert compute_target_size(480, 640, mode="4k", target_long_edge=3840) == (2880, 3840)
     assert compute_target_size(640, 480, mode="4x") == (2560, 1920)
+    assert compute_target_size(640, 480, mode="1x") == (640, 480)
 
 
 def test_tiled_upscale_tensor_matches_full_pass_without_seams() -> None:
@@ -57,3 +58,21 @@ def test_upscaler_preserves_rgba_and_never_overwrites_input(tmp_path: Path) -> N
         assert False, "Expected ValueError when overwriting input"
     except ValueError:
         pass
+
+
+def test_deblur_1x_keeps_original_size_and_reports_sharpness(tmp_path: Path) -> None:
+    src = tmp_path / "blurry.png"
+    out = tmp_path / "blurry_deblurred.png"
+    Image.new("RGB", (64, 48), (120, 140, 160)).save(src, format="PNG")
+
+    dummy = object.__new__(Upscaler4K)
+    dummy.device = torch.device("cpu")
+    dummy.scale = 1
+    dummy.variant = "deblur"
+    dummy.model = nn.Identity().eval()
+    dummy.use_half = False
+
+    res = dummy.upscale_image(src, out, mode="1x", output_format="png")
+    assert (res["output_width"], res["output_height"]) == (64, 48)
+    assert res["variant"] == "deblur"
+    assert "sharpness_before" in res and "sharpness_after" in res

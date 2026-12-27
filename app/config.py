@@ -22,10 +22,12 @@ STATIC_DIR: Path = PROJECT_ROOT / "static"
 
 QUARANTINE_DIR_NAME: str = "_quarantine"
 UPSCALED_DIR_NAME: str = "_upscaled_4k"
+DEBLURRED_DIR_NAME: str = "_deblurred"
 
 SKIP_DIRS: frozenset[str] = frozenset({
     QUARANTINE_DIR_NAME,
     UPSCALED_DIR_NAME,
+    DEBLURRED_DIR_NAME,
     ".git",
     "__pycache__",
     ".venv",
@@ -97,3 +99,5 @@ VIDEO_FAST_MODEL_FILENAME: str = "realesr-general-x4v3.pth"
 VIDEO_FAST_MODEL_URL: str = (
     "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth"
 )
+DEBLUR_REPO_ID: str = "utnah/esrgan"
+DEBLUR_FILENAME: str = "1x_DeBLR.pth"

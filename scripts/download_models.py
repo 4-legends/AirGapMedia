@@ -17,6 +17,8 @@ from spandrel import ModelLoader
 from transformers import AutoImageProcessor, AutoModel, AutoProcessor
 
 from app.config import (
+    DEBLUR_FILENAME,
+    DEBLUR_REPO_ID,
     DEDUP_MODEL_ID,
     LOCAL_ONLY,
     MODELS_DIR,
@@ -59,12 +61,22 @@ def main() -> int:
     ModelLoader(device="cpu").load_from_file(Path(weights_path))
 
     fast_path = realesrgan_dir / VIDEO_FAST_MODEL_FILENAME
-    print(f"[5/5] Downloading fast 4K video model: {VIDEO_FAST_MODEL_FILENAME}")
+    print(f"[5/6] Downloading fast 4K video model: {VIDEO_FAST_MODEL_FILENAME}")
     if not fast_path.is_file():
         tmp = fast_path.with_suffix(".tmp")
         urllib.request.urlretrieve(VIDEO_FAST_MODEL_URL, tmp)
         tmp.replace(fast_path)
     ModelLoader(device="cpu").load_from_file(fast_path)
+
+    deblur_dir = MODELS_DIR / "deblur"
+    deblur_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[6/6] Downloading blurry image restoration model: {DEBLUR_REPO_ID}/{DEBLUR_FILENAME}")
+    deblur_path = hf_hub_download(
+        repo_id=DEBLUR_REPO_ID,
+        filename=DEBLUR_FILENAME,
+        local_dir=str(deblur_dir),
+    )
+    ModelLoader(device="cpu").load_from_file(Path(deblur_path))
 
     status = get_model_manager().get_system_status()
     print("\nCache verification:")

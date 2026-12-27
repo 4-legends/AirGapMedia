@@ -12,6 +12,7 @@ import torch
 from huggingface_hub import try_to_load_from_cache
 
 from app.config import (
+    DEBLUR_FILENAME,
     DEDUP_MODEL_ID,
     LOCAL_ONLY,
     MODELS_DIR,
@@ -52,6 +53,11 @@ def is_upscaler_cached() -> bool:
 def is_video_fast_upscaler_cached() -> bool:
     """Return True if realesr-general-x4v3.pth exists under MODELS_DIR."""
     return (MODELS_DIR / "realesrgan" / VIDEO_FAST_MODEL_FILENAME).is_file()
+
+
+def is_deblur_cached() -> bool:
+    """Return True if 1x_DeBLR.pth exists under MODELS_DIR."""
+    return (MODELS_DIR / "deblur" / DEBLUR_FILENAME).is_file()
 
 
 class ModelManager:
@@ -177,6 +183,12 @@ class ModelManager:
                 "task": "Fast 4K Video Super-Resolution",
                 "cached": is_video_fast_upscaler_cached(),
                 "loaded": any(k.startswith("upscaler:fast:") for k in loaded_keys),
+            },
+            "deblur_1x": {
+                "model_id": DEBLUR_FILENAME,
+                "task": "Blurry Image Restoration (1x Deblur)",
+                "cached": is_deblur_cached(),
+                "loaded": any(k.startswith("upscaler:deblur:") for k in loaded_keys),
             },
         }
         return {

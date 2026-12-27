@@ -82,9 +82,10 @@ class DuplicateScanRequest(BaseModel):
 
 class UpscalePathRequest(BaseModel):
     path: str
-    mode: str = Field(default="4k", pattern="^(4k|4x)$")
+    mode: str = Field(default="4k", pattern="^(4k|4x|1x)$")
     output_format: str = Field(default="png", pattern="^(png|jpg|jpeg|webp)$")
     enhance_existing_4k: bool = False
+    variant: str = Field(default="quality", pattern="^(quality|deblur)$")
 
 
 class UpscaleVideoRequest(BaseModel):
@@ -169,23 +170,29 @@ async def api_upscale_upload(
     mode: str = Form("4k"),
     output_format: str = Form("png"),
     enhance_existing_4k: bool = Form(True),
+    variant: str = Form("quality"),
 ) -> dict[str, Any]:
-    if mode not in {"4k", "4x"}:
-        raise HTTPException(status_code=400, detail="mode must be '4k' or '4x'")
+    if mode not in {"4k", "4x", "1x"}:
+        raise HTTPException(status_code=400, detail="mode must be '4k', '4x', or '1x'")
+    if variant not in {"quality", "deblur"}:
+        raise HTTPException(status_code=400, detail="variant must be 'quality' or 'deblur'")
     if output_format.lower() not in {"png", "jpg", "jpeg", "webp"}:
         raise HTTPException(status_code=400, detail="output_format must be png, jpg, jpeg, or webp")
     content = await file.read()
     if not content:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
     try:
+        kind = "deblur_single" if variant == "deblur" else "upscale_single"
         result = await _run_exclusive(
-            "upscale_single",
+            kind,
             upscale_uploaded_bytes,
             file.filename or "upload.png",
             content,
             mode,
             output_format,
             enhance_existing_4k,
+            None,
+            variant,
         )
         return {"mode": "single", "result": result}
     except ValueError as exc:
@@ -197,14 +204,16 @@ async def api_upscale_path(req: UpscalePathRequest) -> dict[str, Any]:
     target = Path(req.path).expanduser()
     if target.is_dir():
         root = register_allowed_root(target)
+        kind = "deblur_batch" if req.variant == "deblur" else "upscale_batch"
         job = get_job_store().run_in_background(
-            "upscale_batch",
+            kind,
             lambda cb: upscale_folder(
                 root,
                 mode=req.mode,
                 output_format=req.output_format,
                 enhance_existing_4k=req.enhance_existing_4k,
                 progress_cb=cb,
+                variant=req.variant,
             ),
         )
         return {"mode": "batch", **job}
@@ -213,14 +222,18 @@ async def api_upscale_path(req: UpscalePathRequest) -> dict[str, Any]:
         resolved = target.resolve()
         register_allowed_root(resolved.parent)
         try:
+            kind = "deblur_single" if req.variant == "deblur" else "upscale_single"
             res = await _run_exclusive(
-                "upscale_single",
+                kind,
                 upscale_single_file,
                 resolved,
                 None,
                 req.mode,
                 req.output_format,
                 req.enhance_existing_4k,
+                None,
+                None,
+                req.variant,
             )
             return {"mode": "single", "result": res}
         except ValueError as exc:
