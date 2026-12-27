@@ -910,24 +910,37 @@ function showSingleUpscale(res) {
 function showBatchUpscale(res) {
   $("up-batch-result").classList.remove("hidden");
   $("up-batch-meta").innerHTML = `
-    <span>Upscaled: <strong>${res.upscaled_count}</strong></span>
+    <span>Processed: <strong>${res.upscaled_count}</strong></span>
     <span>Skipped (&ge;4K): <strong>${res.skipped_count}</strong></span>
     <span>Errors: <strong>${res.error_count}</strong></span>
     <span>Output: <code>${esc(res.output_dir)}</code></span>
   `;
   const tbody = $("up-batch-tbody");
   tbody.innerHTML = "";
+  const frag = document.createDocumentFragment();
   for (const r of res.results) {
     const tr = document.createElement("tr");
+    const previewSrc = r.output_path || r.input_path;
+    const name = r.input_path.split("/").pop();
     tr.innerHTML = `
-      <td>${esc(r.input_path.split("/").pop())}</td>
+      <td><img class="thumb" src="${imageUrl(previewSrc, 1)}" loading="lazy" alt="" /></td>
+      <td>${esc(name)}</td>
       <td>${r.input_width}&times;${r.input_height}</td>
       <td>${r.skipped ? `<span class="muted">${esc(r.reason)}</span>` : `${r.output_width}&times;${r.output_height}`}</td>
       <td>${r.elapsed_sec}s</td>
-      <td>${r.output_path ? `<a class="btn btn-secondary btn-sm" href="/api/download?path=${encodeURIComponent(r.output_path)}" download>Download</a>` : "-"}</td>
+      <td>${r.output_path ? `<button class="btn btn-secondary btn-sm batch-compare-btn" type="button">Compare</button>` : "-"}</td>
     `;
-    tbody.appendChild(tr);
+    tr.querySelector("img.thumb").addEventListener("click", () => openLightbox(previewSrc, name));
+    const cmpBtn = tr.querySelector(".batch-compare-btn");
+    if (cmpBtn) {
+      cmpBtn.addEventListener("click", () => {
+        showSingleUpscale(r);
+        $("up-single-result").scrollIntoView({ behavior: "smooth" });
+      });
+    }
+    frag.appendChild(tr);
   }
+  tbody.appendChild(frag);
 }
 
 // Interactive Before/After split slider
