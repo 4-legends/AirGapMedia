@@ -26,6 +26,11 @@
         <span class="dot"></span>
         <span id="status-text">Checking GPU...</span>
       </div>
+      <select id="resource-profile" class="btn btn-secondary btn-sm" title="Host resource profile">
+        <option value="balanced" selected>Balanced (PC responsive)</option>
+        <option value="max_speed">Max Speed (all cores)</option>
+        <option value="background">Background (1 GPU free)</option>
+      </select>
       <button id="global-stop-btn" class="btn btn-danger btn-sm hidden" type="button">Stop Task</button>
       <button id="open-quarantine-btn" class="btn btn-secondary" type="button">
         _quarantine Manager

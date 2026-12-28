@@ -75,11 +75,34 @@ def is_diffusion_rescue_cached() -> bool:
     return isinstance(cached, str) and Path(cached).is_file()
 
 
+VALID_RESOURCE_PROFILES: frozenset[str] = frozenset({"balanced", "max_speed", "background"})
+
+
+def resolve_resource_budget(manager: Any | None = None) -> dict[str, Any]:
+    """Read active CPU/GPU/ffmpeg budget from manager (with safe fallback for test stubs)."""
+    if manager is not None and hasattr(manager, "get_resource_budget"):
+        return manager.get_resource_budget()
+    if manager is None:
+        return get_model_manager().get_resource_budget()
+    # Stub manager fallback for unit tests
+    total_cpus = max(1, os.cpu_count() or 4)
+    devs = list(getattr(manager, "devices", [torch.device("cpu")])) or [torch.device("cpu")]
+    return {
+        "profile": "balanced",
+        "active_devices": [str(d) for d in devs],
+        "cpu_workers": max(1, total_cpus - 2),
+        "ffmpeg_threads": max(1, (total_cpus - 2) // max(1, len(devs))),
+        "ffmpeg_nice": 10,
+    }
+
+
 class ModelManager:
     """Thread-safe lazy loader and multi-GPU memory manager for the 8 task-specific local models."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._profile_lock = threading.Lock()
+        self._resource_profile: str = "balanced"
         self._models: dict[str, Any] = {}
         if torch.cuda.is_available() and torch.cuda.device_count() > 0:
             self.devices = [torch.device(f"cuda:{i}") for i in range(torch.cuda.device_count())]
@@ -87,6 +110,64 @@ class ModelManager:
             self.devices = [torch.device("cpu")]
         self.device = self.devices[0]
         self.cpu_workers = max(2, os.cpu_count() or 4)
+
+    def _compute_active_devices(self, profile: str) -> list[torch.device]:
+        if profile == "background" and len(self.devices) >= 2:
+            return list(self.devices[1:])
+        return list(self.devices)
+
+    def get_active_devices(self) -> list[torch.device]:
+        with self._profile_lock:
+            profile = self._resource_profile
+        return self._compute_active_devices(profile)
+
+    def get_default_device(self) -> torch.device:
+        return self.get_active_devices()[0]
+
+    def get_resource_budget(self) -> dict[str, Any]:
+        with self._profile_lock:
+            profile = self._resource_profile
+        active = self._compute_active_devices(profile)
+        total_cpus = max(1, os.cpu_count() or 4)
+        n_gpus = max(1, len(active))
+        if profile == "max_speed":
+            cpu_workers = total_cpus
+            ffmpeg_threads = max(1, total_cpus // n_gpus)
+            ffmpeg_nice = 0
+        elif profile == "background":
+            cpu_workers = max(1, total_cpus // 2)
+            ffmpeg_threads = max(1, total_cpus // 4)
+            ffmpeg_nice = 15
+        else:
+            cpu_workers = max(1, total_cpus - 2)
+            ffmpeg_threads = max(1, cpu_workers // n_gpus)
+            ffmpeg_nice = 10
+        return {
+            "profile": profile,
+            "active_devices": [str(d) for d in active],
+            "cpu_workers": cpu_workers,
+            "ffmpeg_threads": ffmpeg_threads,
+            "ffmpeg_nice": ffmpeg_nice,
+        }
+
+    def set_resource_profile(self, profile: str) -> dict[str, Any]:
+        if profile not in VALID_RESOURCE_PROFILES:
+            raise ValueError(f"Unsupported resource profile: {profile!r}. Choose from {sorted(VALID_RESOURCE_PROFILES)}")
+        with self._profile_lock:
+            old_active = self._compute_active_devices(self._resource_profile)
+            self._resource_profile = profile
+            new_active = self._compute_active_devices(profile)
+        if old_active != new_active:
+            # Invalidate multi-GPU cached models so switching to/from background mode respects active_devices.
+            with self._lock:
+                for key in ("triage", "dedup", "quality"):
+                    self._models.pop(key, None)
+            gc.collect()
+            if torch.cuda.is_available():
+                for idx in range(torch.cuda.device_count()):
+                    with torch.cuda.device(idx):
+                        torch.cuda.empty_cache()
+        return self.get_resource_budget()
 
     def unload_all(self, except_key: str | None = None) -> None:
         """Unload cached models (keeping keys prefixed by except_key) and release VRAM across all GPUs."""
@@ -101,31 +182,34 @@ class ModelManager:
                     torch.cuda.empty_cache()
 
     def get_triage_classifier(self) -> Any:
+        active = self.get_active_devices()
         with self._lock:
             if "triage" not in self._models:
                 from app.models.triage_model import ImageTriageClassifier
 
-                self._models["triage"] = ImageTriageClassifier(devices=self.devices)
+                self._models["triage"] = ImageTriageClassifier(devices=active)
             return self._models["triage"]
 
     def get_dedup_embedder(self) -> Any:
+        active = self.get_active_devices()
         with self._lock:
             if "dedup" not in self._models:
                 from app.models.dedup_model import DuplicateEmbedder
 
-                self._models["dedup"] = DuplicateEmbedder(devices=self.devices)
+                self._models["dedup"] = DuplicateEmbedder(devices=active)
             return self._models["dedup"]
 
     def get_quality_scorer(self) -> Any:
+        active = self.get_active_devices()
         with self._lock:
             if "quality" not in self._models:
                 from app.models.quality_model import ImageQualityScorer
 
-                self._models["quality"] = ImageQualityScorer(devices=self.devices)
+                self._models["quality"] = ImageQualityScorer(devices=active)
             return self._models["quality"]
 
     def get_upscaler(self, device: torch.device | None = None, variant: str = "quality") -> Any:
-        dev = device or self.device
+        dev = device or self.get_default_device()
         key = f"upscaler:{variant}:{dev}"
         with self._lock:
             if key not in self._models:
@@ -135,11 +219,11 @@ class ModelManager:
             return self._models[key]
 
     def get_upscalers(self, variant: str = "quality") -> list[Any]:
-        """Return one Upscaler4K replica per available GPU for parallel batch/video upscaling."""
-        return [self.get_upscaler(dev, variant=variant) for dev in self.devices]
+        """Return one Upscaler4K replica per active GPU for parallel batch/video upscaling."""
+        return [self.get_upscaler(dev, variant=variant) for dev in self.get_active_devices()]
 
     def get_face_restorer(self, device: torch.device | None = None) -> Any:
-        dev = device or self.device
+        dev = device or self.get_default_device()
         key = f"upscaler:face:{dev}"
         with self._lock:
             if key not in self._models:
@@ -149,10 +233,10 @@ class ModelManager:
             return self._models[key]
 
     def get_face_restorers(self) -> list[Any]:
-        return [self.get_face_restorer(dev) for dev in self.devices]
+        return [self.get_face_restorer(dev) for dev in self.get_active_devices()]
 
     def get_diffusion_rescuer(self, device: torch.device | None = None) -> Any:
-        dev = device or self.device
+        dev = device or self.get_default_device()
         key = f"upscaler:diffusion:{dev}"
         with self._lock:
             if key not in self._models:
@@ -241,10 +325,13 @@ class ModelManager:
                 "loaded": any(k.startswith("upscaler:diffusion:") for k in loaded_keys),
             },
         }
+        budget = self.get_resource_budget()
         return {
             "airgap_mode": LOCAL_ONLY,
             "telemetry_disabled": True,
-            "cpu_workers": self.cpu_workers,
+            "cpu_workers": budget["cpu_workers"],
+            "resource_profile": budget["profile"],
+            "resource_budget": budget,
             "gpu": gpu_info,
             "active_job": get_job_store().get_active(),
             "models": models_status,

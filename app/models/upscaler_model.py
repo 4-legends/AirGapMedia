@@ -321,7 +321,10 @@ class Upscaler4K:
 
         out_resolved.parent.mkdir(parents=True, exist_ok=True)
         save_kwargs: dict[str, Any] = {}
-        if fmt == "JPEG":
+        if fmt == "PNG":
+            # compress_level=1 is 100% lossless and ~4-5x faster on CPU than default level 6.
+            save_kwargs = {"compress_level": 1}
+        elif fmt == "JPEG":
             save_kwargs = {"quality": 95, "optimize": True}
         elif fmt == "WEBP":
             save_kwargs = {"quality": 95, "method": 4}

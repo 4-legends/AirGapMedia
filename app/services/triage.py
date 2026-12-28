@@ -17,14 +17,12 @@ from app.config import (
     JUNK_FILE_NAMES,
 )
 from app.media import hash_file, is_image_file, iter_files, probe_image
-from app.models.manager import ModelManager, get_model_manager
+from app.models.manager import ModelManager, get_model_manager, resolve_resource_budget
 from app.services.jobs import JobCancelledError
 
 _COPY_NAME_RE = re.compile(r"(?:\(\d+\)|copy|duplicate|_\d+)$", re.IGNORECASE)
 
 _ACTION_ORDER = {"discard": 0, "review": 1, "keep": 2}
-
-_CPU_WORKERS = max(2, os.cpu_count() or 4)
 
 
 def _safe_hash(path: Path, partial: bool = False) -> str | None:
@@ -118,10 +116,11 @@ def scan_backup(
             continue
         candidates_for_dedup.append(fpath)
 
-    # Probe image integrity on all CPU cores (PIL releases the GIL while decoding).
+    # Probe image integrity on active CPU budget (PIL releases the GIL while decoding).
+    cpu_workers = resolve_resource_budget(manager)["cpu_workers"]
     image_candidates = [p for p in candidates_for_dedup if is_image_file(p)]
     corrupt: set[Path] = set()
-    with ThreadPoolExecutor(max_workers=_CPU_WORKERS) as pool:
+    with ThreadPoolExecutor(max_workers=cpu_workers) as pool:
         for idx, (p, dims) in enumerate(zip(image_candidates, pool.map(probe_image, image_candidates)), start=1):
             if dims is None:
                 corrupt.add(p)
@@ -143,7 +142,7 @@ def scan_backup(
     keepers: list[Path] = [g[0] for g in by_size.values() if len(g) == 1]
     multi = [p for g in by_size.values() if len(g) > 1 for p in g]
 
-    with ThreadPoolExecutor(max_workers=_CPU_WORKERS) as pool:
+    with ThreadPoolExecutor(max_workers=cpu_workers) as pool:
         partial_hashes = dict(zip(multi, pool.map(lambda p: _safe_hash(p, partial=True), multi)))
         by_partial: dict[tuple[int, str], list[Path]] = defaultdict(list)
         for p in multi:

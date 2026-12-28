@@ -185,6 +185,10 @@ class AlbumExportRequest(BaseModel):
     albums: list[AlbumExportItemSpec]
 
 
+class ResourceProfileRequest(BaseModel):
+    profile: str
+
+
 @app.get("/")
 async def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
@@ -193,6 +197,14 @@ async def index() -> FileResponse:
 @app.get("/api/status")
 async def api_status() -> dict[str, Any]:
     return get_model_manager().get_system_status()
+
+
+@app.post("/api/settings/resources")
+async def api_set_resource_profile(req: ResourceProfileRequest) -> dict[str, Any]:
+    try:
+        return get_model_manager().set_resource_profile(req.profile)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/jobs/{job_id}")

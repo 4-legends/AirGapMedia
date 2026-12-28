@@ -174,8 +174,10 @@ class ImageQualityScorer:
         if total == 0:
             return {}
 
+        from app.models.manager import resolve_resource_budget
+
         num_gpus = min(len(self._replicas), total)
-        cpu_threads = max(2, os.cpu_count() or 4)
+        cpu_threads = resolve_resource_budget()["cpu_workers"]
         out: dict[Path, dict[str, Any]] = {}
         lock = threading.Lock()
         done = 0

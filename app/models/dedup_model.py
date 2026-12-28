@@ -22,6 +22,7 @@ from app.media import load_image_rgb
 def cluster_embeddings(
     embeddings: np.ndarray,
     threshold: float = 0.88,
+    device: torch.device | None = None,
 ) -> list[list[tuple[int, float]]]:
     """Group L2-normalized embeddings via greedy anchor clustering without transitive chaining.
 
@@ -39,8 +40,15 @@ def cluster_embeddings(
     assigned = np.zeros(n, dtype=bool)
     clusters: list[list[tuple[int, float]]] = []
 
-    use_cuda = torch.cuda.is_available() and n >= 128
-    emb_tensor = torch.from_numpy(emb).to("cuda" if use_cuda else "cpu")
+    if device is None and torch.cuda.is_available() and n >= 128:
+        from app.models.manager import get_model_manager
+
+        target_dev = get_model_manager().get_default_device()
+    elif device is not None and n >= 128:
+        target_dev = device
+    else:
+        target_dev = torch.device("cpu")
+    emb_tensor = torch.from_numpy(emb).to(target_dev)
 
     for start in range(0, n, chunk_size):
         end = min(start + chunk_size, n)
@@ -111,9 +119,12 @@ class DuplicateEmbedder:
         if total == 0:
             return [], np.empty((0, 768), dtype=np.float32)
 
+        from app.models.manager import resolve_resource_budget
+
         indexed = list(enumerate(paths))
         num_workers = min(len(self._replicas), total)
-        decode_threads = max(2, (os.cpu_count() or 4) // num_workers)
+        cpu_cap = resolve_resource_budget()["cpu_workers"]
+        decode_threads = max(1, cpu_cap // num_workers)
         collected: list[tuple[int, Path, np.ndarray]] = []
         lock = threading.Lock()
         processed = 0

@@ -29,9 +29,9 @@ from app.config import (
     VIDEO_EXTENSIONS,
 )
 from app.media import is_path_within, iter_files
+from app.models.manager import resolve_resource_budget
 from app.services.jobs import JobCancelledError
 
-_CPU_WORKERS = max(2, os.cpu_count() or 4)
 _CACHE_DB_PATH = OUTPUTS_DIR / "albums_cache.sqlite3"
 _SESSION_LOCK = threading.Lock()
 _ALBUM_SESSIONS: dict[str, dict[str, Any]] = {}
@@ -630,8 +630,9 @@ def scan_albums(
 
         newly_extracted: list[dict[str, Any]] = []
         if to_extract:
+            cpu_workers = resolve_resource_budget()["cpu_workers"]
             _report("Extracting photo & video metadata", len(items), total)
-            with ThreadPoolExecutor(max_workers=_CPU_WORKERS) as pool:
+            with ThreadPoolExecutor(max_workers=cpu_workers) as pool:
                 for idx, rec in enumerate(pool.map(_extract_one, to_extract), start=1):
                     newly_extracted.append(rec)
                     if idx % 100 == 0 or idx == len(to_extract):

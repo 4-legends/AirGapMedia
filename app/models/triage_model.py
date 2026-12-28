@@ -126,8 +126,11 @@ class ImageTriageClassifier:
         if total == 0:
             return {}
 
+        from app.models.manager import resolve_resource_budget
+
         num_workers = min(len(self._replicas), total)
-        decode_threads = max(2, (os.cpu_count() or 4) // num_workers)
+        cpu_cap = resolve_resource_budget()["cpu_workers"]
+        decode_threads = max(1, cpu_cap // num_workers)
         results: dict[Path, dict[str, Any]] = {}
         lock = threading.Lock()
         processed = 0

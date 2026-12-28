@@ -14,13 +14,12 @@ import numpy as np
 
 from app.media import hash_file, is_image_file, iter_files, probe_image
 from app.models.dedup_model import cluster_embeddings
-from app.models.manager import ModelManager, get_model_manager
+from app.models.manager import ModelManager, get_model_manager, resolve_resource_budget
 from app.models.quality_model import rank_duplicate_group
 from app.services.jobs import JobCancelledError
 
 _CACHE_LOCK = threading.Lock()
 _EMBEDDING_CACHE: dict[str, dict[str, Any]] = {}
-_CPU_WORKERS = max(2, os.cpu_count() or 4)
 
 
 def _safe_hash(path: Path, partial: bool = False) -> str | None:
@@ -34,6 +33,7 @@ def _size_grouped_hashes(
     paths: list[Path],
     sizes: list[int],
     cancel_event: threading.Event | None = None,
+    cpu_workers: int | None = None,
 ) -> list[str | None]:
     """Hash only files sharing a byte size (unique-sized files cannot be exact duplicates)."""
     hashes: list[str | None] = [None] * len(paths)
@@ -47,7 +47,8 @@ def _size_grouped_hashes(
     if cancel_event is not None and cancel_event.is_set():
         raise JobCancelledError("Stopped by user")
 
-    with ThreadPoolExecutor(max_workers=_CPU_WORKERS) as pool:
+    workers = cpu_workers or resolve_resource_budget()["cpu_workers"]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         partials = list(pool.map(lambda i: _safe_hash(paths[i], partial=True), multi_indices))
         by_partial: dict[tuple[int, str], list[int]] = defaultdict(list)
         for idx, ph in zip(multi_indices, partials):
@@ -217,9 +218,10 @@ def scan_duplicates(
     _report("Collecting images", 0, 0)
 
     all_images = [p for p in iter_files(root, skip_junk_dirs=True) if is_image_file(p)]
+    cpu_workers = resolve_resource_budget(mgr)["cpu_workers"]
     readable_paths: list[Path] = []
     dims_map: dict[Path, tuple[int, int]] = {}
-    with ThreadPoolExecutor(max_workers=_CPU_WORKERS) as pool:
+    with ThreadPoolExecutor(max_workers=cpu_workers) as pool:
         for idx, (p, dims) in enumerate(zip(all_images, pool.map(probe_image, all_images)), start=1):
             if dims is not None:
                 readable_paths.append(p)

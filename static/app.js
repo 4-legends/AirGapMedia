@@ -164,6 +164,10 @@ async function refreshStatus() {
     const busy = st.active_job ? ` · BUSY: ${st.active_job.kind} (${st.active_job.stage})` : "";
     $("status-text").textContent = `${modeTag} · ${gpuName} · ${st.cpu_workers} CPU · ${cachedCount}/${totalModels} Models${busy}`;
     document.querySelector("#status-badge .dot").style.background = st.active_job ? "var(--warn)" : "var(--good)";
+    const profEl = $("resource-profile");
+    if (profEl && st.resource_profile && profEl.value !== st.resource_profile) {
+      profEl.value = st.resource_profile;
+    }
     const globalStop = $("global-stop-btn");
     if (st.active_job && st.active_job.cancellable !== false) {
       globalStop.classList.remove("hidden");
@@ -177,6 +181,22 @@ async function refreshStatus() {
   }
 }
 setInterval(refreshStatus, 3000);
+
+$("resource-profile").addEventListener("change", async (e) => {
+  const profile = e.target.value;
+  try {
+    const budget = await apiJson("/api/settings/resources", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ profile }),
+    });
+    showToast(`Resource profile: ${budget.profile} (${budget.active_devices.length} GPU · ${budget.cpu_workers} CPU · nice ${budget.ffmpeg_nice})`);
+    refreshStatus();
+  } catch (err) {
+    showToast(err.message, true);
+    refreshStatus();
+  }
+});
 
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {

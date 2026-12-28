@@ -20,7 +20,7 @@ import numpy as np
 
 from app.config import OUTPUTS_DIR, UPSCALED_DIR_NAME, VIDEO_EXTENSIONS
 from app.media import iter_files, unique_path
-from app.models.manager import ModelManager, get_model_manager
+from app.models.manager import ModelManager, get_model_manager, resolve_resource_budget
 from app.models.upscaler_model import compute_target_size
 from app.services.jobs import JobCancelledError
 
@@ -140,14 +140,36 @@ def probe_video(path: Path | str) -> dict[str, Any]:
     }
 
 
-def _codec_args(codec: str, preset: str) -> list[str]:
+def _nice_prefix(nice_val: int) -> list[str]:
+    if nice_val > 0:
+        nice_bin = shutil.which("nice")
+        if nice_bin:
+            return [nice_bin, "-n", str(int(nice_val))]
+    return []
+
+
+def _codec_args(
+    codec: str,
+    preset: str,
+    gpu_index: int | None = None,
+    threads: int | None = None,
+) -> list[str]:
     cq = "17" if preset == "slow" else "19"
     nv_preset = "p6" if preset == "slow" else "p5"
     if codec == "hevc_nvenc":
-        return ["-c:v", "hevc_nvenc", "-preset", nv_preset, "-rc", "vbr", "-cq", cq, "-b:v", "0", "-tag:v", "hvc1"]
+        args = ["-c:v", "hevc_nvenc", "-preset", nv_preset, "-rc", "vbr", "-cq", cq, "-b:v", "0", "-tag:v", "hvc1"]
+        if gpu_index is not None:
+            args += ["-gpu", str(gpu_index)]
+        return args
     if codec == "h264_nvenc":
-        return ["-c:v", "h264_nvenc", "-preset", nv_preset, "-rc", "vbr", "-cq", cq, "-b:v", "0"]
-    return ["-c:v", "libx264", "-preset", "medium", "-crf", cq]
+        args = ["-c:v", "h264_nvenc", "-preset", nv_preset, "-rc", "vbr", "-cq", cq, "-b:v", "0"]
+        if gpu_index is not None:
+            args += ["-gpu", str(gpu_index)]
+        return args
+    args = ["-c:v", "libx264", "-preset", "medium", "-crf", cq]
+    if threads is not None and threads >= 1:
+        args += ["-threads", str(threads)]
+    return args
 
 
 def upscale_video(
@@ -210,6 +232,11 @@ def upscale_video(
     if dest == src:
         raise ValueError("Refusing to overwrite input video; output_path must differ from input_path")
 
+    budget = resolve_resource_budget(manager)
+    ff_threads = max(1, int(budget["ffmpeg_threads"]))
+    ff_nice = int(budget["ffmpeg_nice"])
+    nice_prefix = _nice_prefix(ff_nice)
+
     cancel_event = getattr(progress_cb, "cancel_event", None)
     trf_path: Path | None = None
     if stabilize:
@@ -221,27 +248,41 @@ def upscale_video(
         os.close(trf_fd)
         trf_path = Path(trf_name)
         safe_trf = str(trf_path).replace("\\", "/").replace(":", "\\:")
-        detect_proc = subprocess.run(
-            [
-                ffmpeg,
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                str(src),
-                "-vf",
-                f"vidstabdetect=shakiness=6:accuracy=10:result='{safe_trf}'",
-                "-f",
-                "null",
-                "-",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if detect_proc.returncode != 0:
+        detect_cmd = nice_prefix + [
+            ffmpeg,
+            "-y",
+            "-v",
+            "error",
+            "-threads",
+            str(ff_threads),
+            "-i",
+            str(src),
+            "-filter_threads",
+            str(ff_threads),
+            "-vf",
+            f"vidstabdetect=shakiness=6:accuracy=10:result='{safe_trf}'",
+            "-f",
+            "null",
+            "-",
+        ]
+        detect_proc = subprocess.Popen(detect_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            while detect_proc.poll() is None:
+                if cancel_event is not None and cancel_event.is_set():
+                    detect_proc.terminate()
+                    try:
+                        detect_proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        detect_proc.kill()
+                        detect_proc.wait(timeout=5)
+                    raise JobCancelledError("Stopped by user")
+                time.sleep(0.2)
+            _, detect_err = detect_proc.communicate()
+            if detect_proc.returncode != 0:
+                raise RuntimeError(f"ffmpeg vidstabdetect failed: {(detect_err or '').strip()}")
+        except Exception:
             trf_path.unlink(missing_ok=True)
-            raise RuntimeError(f"ffmpeg vidstabdetect failed: {detect_proc.stderr.strip()}")
+            raise
 
     variant = "fast" if preset == "fast" else "quality"
     if upscalers is None:
@@ -250,6 +291,12 @@ def upscale_video(
         if progress_cb is not None:
             progress_cb(stage=f"Loading {preset} video model", current=0, total=meta["est_frames"])
         upscalers = mgr.get_upscalers(variant=variant)
+
+    # Pin NVENC session to the primary GPU running this video so background mode never touches GPU 0.
+    nvenc_gpu_index: int | None = None
+    first_dev = getattr(upscalers[0], "device", None) if upscalers else None
+    if first_dev is not None and getattr(first_dev, "type", None) == "cuda":
+        nvenc_gpu_index = first_dev.index if first_dev.index is not None else 0
 
     dec_filters: list[str] = []
     if trf_path is not None:
@@ -267,12 +314,12 @@ def upscale_video(
         # Clean old compression blocks and temporal grain before SR to minimize flicker.
         dec_filters.append("deblock=filter=weak:block=4,atadenoise=0a=0.03:0b=0.06:1a=0.03:1b=0.06:2a=0.03:2b=0.06")
 
-    dec_cmd = [ffmpeg, "-v", "error", "-i", str(src)]
+    dec_cmd = nice_prefix + [ffmpeg, "-v", "error", "-threads", str(ff_threads), "-i", str(src)]
     if dec_filters:
-        dec_cmd += ["-vf", ",".join(dec_filters)]
+        dec_cmd += ["-filter_threads", str(ff_threads), "-vf", ",".join(dec_filters)]
     dec_cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
 
-    enc_cmd = [
+    enc_cmd = nice_prefix + [
         ffmpeg,
         "-y",
         "-v",
@@ -296,7 +343,7 @@ def upscale_video(
     ]
     # Skip slow CPU-only 4K post-filters (atadenoise/hqdn3d at 3840x2160 bottlenecks GPUs to ~4 fps).
     # In 'slow' mode, temporal pre-cleaning already runs on the low-res input stream above (16x faster).
-    enc_cmd += _codec_args(codec, preset)
+    enc_cmd += _codec_args(codec, preset, gpu_index=nvenc_gpu_index, threads=ff_threads)
     enc_cmd += ["-pix_fmt", "yuv420p"]
     if meta["has_audio"]:
         if meta["audio_codec"] in _MP4_COPYABLE_AUDIO:
