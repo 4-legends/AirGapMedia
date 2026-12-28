@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import DEBLURRED_DIR_NAME, OUTPUTS_DIR, UPSCALED_DIR_NAME
-from app.media import is_image_file, iter_files, probe_image
+from app.media import is_image_file, iter_files, probe_image, unique_path
 from app.models.manager import ModelManager, get_model_manager
 
 _FORMAT_EXT = {
@@ -27,17 +27,6 @@ def _resolve_ext(output_format: str) -> str:
     if fmt not in _FORMAT_EXT:
         raise ValueError(f"Unsupported output format: {output_format}")
     return _FORMAT_EXT[fmt]
-
-
-def _unique_output_path(dest: Path) -> Path:
-    if not dest.exists():
-        return dest
-    idx = 1
-    while True:
-        cand = dest.with_name(f"{dest.stem}_{idx}{dest.suffix}")
-        if not cand.exists():
-            return cand
-        idx += 1
 
 
 def upscale_single_file(
@@ -67,11 +56,11 @@ def upscale_single_file(
     if output_path is None:
         dest_dir = OUTPUTS_DIR / ("deblurred" if is_deblur else "upscaled_4k")
         dest_dir.mkdir(parents=True, exist_ok=True)
-        dest = _unique_output_path(dest_dir / f"{src.stem}_{suffix_tag}{ext}")
+        dest = unique_path(dest_dir / f"{src.stem}_{suffix_tag}{ext}")
     else:
         dest = Path(output_path).resolve()
 
-    if not is_deblur and not enhance_existing_4k and max(orig_w, orig_h) >= 3840:
+    if effective_mode == "4k" and not enhance_existing_4k and max(orig_w, orig_h) >= 3840:
         return {
             "input_path": str(src),
             "output_path": None,
@@ -167,15 +156,22 @@ def upscale_folder(
     done = 0
     t0 = time.perf_counter()
 
-    def _worker(upscaler: Any, shard: list[Path]) -> None:
+    # Pre-assign unique destination paths sequentially so stem collisions (e.g. IMG_001.heic + IMG_001.jpg)
+    # never race across dual-GPU worker threads.
+    reserved: set[Path] = set()
+    work_pairs: list[tuple[Path, Path]] = []
+    for src in image_files:
+        rel = src.relative_to(root)
+        cand = (out_root / rel).with_suffix(ext)
+        if cand.resolve() == src.resolve():
+            cand = cand.with_name(f"{cand.stem}_{'deblurred' if is_deblur else '4k'}{cand.suffix}")
+        work_pairs.append((src, unique_path(cand, reserved)))
+
+    def _worker(upscaler: Any, shard: list[tuple[Path, Path]]) -> None:
         nonlocal done
-        for src in shard:
+        for src, dest in shard:
             if cancel_event is not None and cancel_event.is_set():
                 break
-            rel = src.relative_to(root)
-            dest = (out_root / rel).with_suffix(ext)
-            if dest.resolve() == src.resolve():
-                dest = dest.with_name(f"{dest.stem}_{'deblurred' if is_deblur else '4k'}{dest.suffix}")
             res: dict[str, Any] | None = None
             err: dict[str, str] | None = None
             try:
@@ -202,7 +198,7 @@ def upscale_folder(
                 progress_cb(stage=f"{stage_label} ({len(upscalers)} GPU)", current=cur, total=total)
 
     # One worker thread per GPU, each with its own RealESRGAN replica.
-    shards = [image_files[i :: len(upscalers)] for i in range(len(upscalers))]
+    shards = [work_pairs[i :: len(upscalers)] for i in range(len(upscalers))]
     with ThreadPoolExecutor(max_workers=len(upscalers)) as pool:
         futs = [pool.submit(_worker, up, shard) for up, shard in zip(upscalers, shards) if shard]
         for f in futs:

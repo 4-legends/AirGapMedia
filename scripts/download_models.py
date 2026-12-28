@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import sys
 import urllib.request
 from pathlib import Path
@@ -38,21 +39,21 @@ def main() -> int:
         print("ERROR: AIRGAP_MODE=1 is active. Unset AIRGAP_MODE to download models once.")
         return 1
 
-    print(f"[1/4] Downloading backup triage model: {TRIAGE_MODEL_ID}")
+    print(f"[1/6] Downloading backup triage model: {TRIAGE_MODEL_ID}")
     AutoProcessor.from_pretrained(TRIAGE_MODEL_ID)
     AutoModel.from_pretrained(TRIAGE_MODEL_ID)
 
-    print(f"[2/4] Downloading duplicate similarity embedder: {DEDUP_MODEL_ID}")
+    print(f"[2/6] Downloading duplicate similarity embedder: {DEDUP_MODEL_ID}")
     AutoImageProcessor.from_pretrained(DEDUP_MODEL_ID)
     AutoModel.from_pretrained(DEDUP_MODEL_ID)
 
-    print(f"[3/4] Downloading image quality & aesthetic scorers: {QUALITY_TECH_MODEL}, {QUALITY_AVA_MODEL}")
+    print(f"[3/6] Downloading image quality & aesthetic scorers: {QUALITY_TECH_MODEL}, {QUALITY_AVA_MODEL}")
     pyiqa.create_metric(QUALITY_TECH_MODEL, device="cpu")
     pyiqa.create_metric(QUALITY_AVA_MODEL, device="cpu")
 
     realesrgan_dir = MODELS_DIR / "realesrgan"
     realesrgan_dir.mkdir(parents=True, exist_ok=True)
-    print(f"[4/5] Downloading 4K upscaler weights: {UPSCALER_REPO_ID}/{UPSCALER_FILENAME}")
+    print(f"[4/6] Downloading 4K upscaler weights: {UPSCALER_REPO_ID}/{UPSCALER_FILENAME}")
     weights_path = hf_hub_download(
         repo_id=UPSCALER_REPO_ID,
         filename=UPSCALER_FILENAME,
@@ -64,7 +65,8 @@ def main() -> int:
     print(f"[5/6] Downloading fast 4K video model: {VIDEO_FAST_MODEL_FILENAME}")
     if not fast_path.is_file():
         tmp = fast_path.with_suffix(".tmp")
-        urllib.request.urlretrieve(VIDEO_FAST_MODEL_URL, tmp)
+        with urllib.request.urlopen(VIDEO_FAST_MODEL_URL, timeout=60) as resp, tmp.open("wb") as dst:
+            shutil.copyfileobj(resp, dst)
         tmp.replace(fast_path)
     ModelLoader(device="cpu").load_from_file(fast_path)
 
@@ -87,7 +89,7 @@ def main() -> int:
         print("\nWARNING: Some models did not register as cached.")
         return 1
 
-    print("\nAll 4 task-specific models are cached locally.")
+    print("\nAll 6 task-specific models are cached locally.")
     print("Run standard local UI:")
     print("  uv run uvicorn app.main:app --host 127.0.0.1 --port 8000")
     print("Run strict offline / air-gapped UI (zero outbound network calls):")

@@ -1,10 +1,12 @@
+import threading
 import time
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from app.main import app
+from app.main import app, get_allowed_roots
+from app.services.jobs import get_job_store
 
 client = TestClient(app)
 
@@ -88,3 +90,87 @@ def test_triage_scan_thumbnail_and_quarantine_api_roundtrip(tmp_path: Path) -> N
     assert restored.status_code == 200
     assert restored.json()["restored_count"] == 1
     assert junk_path.is_file()
+
+
+def test_quarantine_list_does_not_expand_allowed_roots(tmp_path: Path) -> None:
+    unregistered = tmp_path / "private_dir"
+    unregistered.mkdir()
+    resp = client.get("/api/quarantine/list", params={"root_dir": str(unregistered)})
+    assert resp.status_code == 200
+    assert unregistered.resolve() not in get_allowed_roots()
+
+
+def test_job_busy_409_and_cancel_endpoint() -> None:
+    store = get_job_store()
+    started = threading.Event()
+    release = threading.Event()
+
+    def _slow_job(cb):
+        started.set()
+        while not cb.is_cancelled() and not release.is_set():
+            time.sleep(0.02)
+        return {"ok": True}
+
+    job = store.run_in_background("test_slow", _slow_job)
+    assert started.wait(timeout=2.0)
+
+    try:
+        # Starting another scan while active must return 409.
+        busy = client.post("/api/triage/scan", json={"root_dir": "/tmp", "run_ai_vision": False})
+        assert busy.status_code == 409
+
+        # Cancel via API endpoint.
+        cancel = client.post(f"/api/jobs/{job['job_id']}/cancel")
+        assert cancel.status_code == 200
+        assert cancel.json()["cancel_requested"] is True
+
+        for _ in range(50):
+            st = client.get(f"/api/jobs/{job['job_id']}").json()
+            if st["status"] == "cancelled":
+                break
+            time.sleep(0.02)
+        assert st["status"] == "cancelled"
+    finally:
+        release.set()
+
+
+def test_video_upload_and_folder_endpoints(tmp_path: Path, monkeypatch) -> None:
+    folder = tmp_path / "vids"
+    folder.mkdir()
+
+    monkeypatch.setattr(
+        "app.main.upscale_video",
+        lambda src, **kw: {"input_path": str(src), "output_path": str(kw.get("output_path") or src), "skipped": False},
+    )
+    monkeypatch.setattr(
+        "app.main.upscale_video_folder",
+        lambda root, **kw: {"folder_path": str(root), "output_dir": str(root / "_upscaled_4k"), "total_videos": 0, "upscaled_count": 0, "skipped_count": 0, "error_count": 0, "results": [], "errors": []},
+    )
+
+    # Single video upload
+    up = client.post(
+        "/api/upscale/video/upload",
+        files={"file": ("clip.mp4", b"fake-mp4-bytes", "video/mp4")},
+        data={"preset": "fast", "mode": "4k", "codec": "libx264"},
+    )
+    assert up.status_code == 200
+    assert up.json()["mode"] == "video"
+    jid = up.json()["job_id"]
+    for _ in range(40):
+        st = client.get(f"/api/jobs/{jid}").json()
+        if st["status"] in {"done", "error"}:
+            break
+        time.sleep(0.02)
+    assert st["status"] == "done"
+
+    # Batch video folder
+    batch = client.post("/api/upscale/video", json={"path": str(folder), "preset": "fast", "mode": "4k", "codec": "libx264"})
+    assert batch.status_code == 200
+    assert batch.json()["mode"] == "video_batch"
+    jid2 = batch.json()["job_id"]
+    for _ in range(40):
+        st2 = client.get(f"/api/jobs/{jid2}").json()
+        if st2["status"] in {"done", "error"}:
+            break
+        time.sleep(0.02)
+    assert st2["status"] == "done"

@@ -1,3 +1,4 @@
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -6,6 +7,7 @@ import torch.nn as nn
 from PIL import Image
 
 from app.models.upscaler_model import Upscaler4K, compute_target_size, tiled_upscale_tensor
+from app.services.upscale import upscale_folder, upscale_single_file
 
 
 class _Dummy2xUpscaler(nn.Module):
@@ -76,3 +78,70 @@ def test_deblur_1x_keeps_original_size_and_reports_sharpness(tmp_path: Path) -> 
     assert (res["output_width"], res["output_height"]) == (64, 48)
     assert res["variant"] == "deblur"
     assert "sharpness_before" in res and "sharpness_after" in res
+
+
+class _StubFolderManager:
+    def __init__(self, upscaler: Upscaler4K) -> None:
+        self._upscaler = upscaler
+
+    def unload_all(self, except_key=None) -> None:
+        pass
+
+    def get_upscaler(self, device=None, variant="quality"):
+        return self._upscaler
+
+    def get_upscalers(self, variant="quality"):
+        return [self._upscaler, self._upscaler]
+
+
+def test_upscale_folder_handles_stem_collisions_and_cancel(tmp_path: Path) -> None:
+    folder = tmp_path / "photos"
+    folder.mkdir()
+    Image.new("RGB", (32, 24), (10, 20, 30)).save(folder / "IMG_001.png", format="PNG")
+    Image.new("RGB", (32, 24), (40, 50, 60)).save(folder / "IMG_001.jpg", format="JPEG")
+
+    dummy = object.__new__(Upscaler4K)
+    dummy.device = torch.device("cpu")
+    dummy.scale = 2
+    dummy.variant = "quality"
+    dummy.model = _Dummy2xUpscaler().eval()
+    dummy.use_half = False
+
+    res = upscale_folder(folder, mode="4x", output_format="png", manager=_StubFolderManager(dummy))
+    assert res["upscaled_count"] == 2
+    assert res["error_count"] == 0
+    out_paths = {r["output_path"] for r in res["results"]}
+    assert len(out_paths) == 2
+    assert all(Path(p).is_file() for p in out_paths)
+
+    # Pre-cancelled event stops immediately with 0 items processed.
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+
+    def _cb(**_fields):
+        pass
+
+    _cb.cancel_event = cancel_ev  # type: ignore[attr-defined]
+    cancelled_res = upscale_folder(folder, mode="4x", output_format="png", progress_cb=_cb, manager=_StubFolderManager(dummy))
+    assert cancelled_res["cancelled"] is True
+    assert cancelled_res["upscaled_count"] == 0
+
+
+def test_4x_mode_does_not_skip_existing_4k_image(tmp_path: Path, monkeypatch) -> None:
+    src = tmp_path / "big.png"
+    Image.new("RGB", (64, 48), (90, 90, 90)).save(src, format="PNG")
+    # Simulate a 4000x3000 image via probe_image without allocating huge RAM.
+    monkeypatch.setattr("app.services.upscale.probe_image", lambda _p: (4000, 3000))
+
+    class _FakeUpscaler:
+        def upscale_image(self, input_path, output_path, mode="4k", target_long_edge=3840, output_format="png"):
+            return {"input_path": str(input_path), "output_path": str(output_path), "mode": mode}
+
+    # In 4k mode with enhance_existing_4k=False, it skips.
+    r4k = upscale_single_file(src, mode="4k", enhance_existing_4k=False, upscaler=_FakeUpscaler(), manager=_StubFolderManager(_FakeUpscaler()))
+    assert r4k["skipped"] is True
+
+    # In 4x mode with enhance_existing_4k=False, it must NOT skip.
+    r4x = upscale_single_file(src, mode="4x", enhance_existing_4k=False, upscaler=_FakeUpscaler(), manager=_StubFolderManager(_FakeUpscaler()))
+    assert r4x["skipped"] is False
+    assert r4x["mode"] == "4x"

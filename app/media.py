@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 from collections.abc import Iterable
 from functools import lru_cache
@@ -37,9 +38,31 @@ def load_image_rgb(path: Path, draft_size: int | None = None) -> Image.Image:
     return _load_transposed(path, "RGB", draft_size=draft_size)
 
 
-def load_image_rgba(path: Path) -> Image.Image:
-    """Load an image with EXIF orientation applied and convert to RGBA."""
-    return _load_transposed(path, "RGBA")
+def unique_path(dest: Path, reserved: set[Path] | None = None) -> Path:
+    """Return dest or dest_N that does not exist on disk and is not in reserved."""
+    cand = dest
+    idx = 1
+    while cand.exists() or (reserved is not None and cand in reserved):
+        cand = dest.with_name(f"{dest.stem}_{idx}{dest.suffix}")
+        idx += 1
+    if reserved is not None:
+        reserved.add(cand)
+    return cand
+
+
+def hash_file(path: Path, partial: bool = False) -> str:
+    """Compute SHA-256 digest (or 128 KB head+tail partial digest for fast pre-filtering)."""
+    h = hashlib.sha256()
+    size = path.stat().st_size
+    with path.open("rb") as f:
+        if partial and size > 131072:
+            h.update(f.read(65536))
+            f.seek(size - 65536)
+            h.update(f.read(65536))
+        else:
+            while chunk := f.read(1024 * 1024):
+                h.update(chunk)
+    return h.hexdigest()
 
 
 def probe_image(path: Path) -> tuple[int, int] | None:
@@ -121,6 +144,8 @@ def iter_files(root_dir: Path, skip_junk_dirs: bool = False) -> list[Path]:
         base = Path(dirpath)
         for fname in sorted(filenames):
             fpath = base / fname
+            if fpath.is_symlink():
+                continue
             if fpath.is_file():
                 collected.append(fpath)
     return collected

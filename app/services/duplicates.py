@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import threading
 from collections import defaultdict
@@ -13,7 +12,7 @@ from typing import Any
 
 import numpy as np
 
-from app.media import is_image_file, iter_files, probe_image
+from app.media import hash_file, is_image_file, iter_files, probe_image
 from app.models.dedup_model import cluster_embeddings
 from app.models.manager import ModelManager, get_model_manager
 from app.models.quality_model import rank_duplicate_group
@@ -24,22 +23,51 @@ _EMBEDDING_CACHE: dict[str, dict[str, Any]] = {}
 _CPU_WORKERS = max(2, os.cpu_count() or 4)
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(1024 * 1024):
-            h.update(chunk)
-    return h.hexdigest()
+def _safe_hash(path: Path, partial: bool = False) -> str | None:
+    try:
+        return hash_file(path, partial=partial)
+    except OSError:
+        return None
 
 
-def _parallel_hashes(paths: list[Path]) -> list[str]:
+def _size_grouped_hashes(
+    paths: list[Path],
+    sizes: list[int],
+    cancel_event: threading.Event | None = None,
+) -> list[str | None]:
+    """Hash only files sharing a byte size (unique-sized files cannot be exact duplicates)."""
+    hashes: list[str | None] = [None] * len(paths)
+    by_size: dict[int, list[int]] = defaultdict(list)
+    for idx, sz in enumerate(sizes):
+        by_size[sz].append(idx)
+
+    multi_indices = [i for grp in by_size.values() if len(grp) > 1 for i in grp]
+    if not multi_indices:
+        return hashes
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("Stopped by user")
+
     with ThreadPoolExecutor(max_workers=_CPU_WORKERS) as pool:
-        return list(pool.map(_sha256_file, paths))
+        partials = list(pool.map(lambda i: _safe_hash(paths[i], partial=True), multi_indices))
+        by_partial: dict[tuple[int, str], list[int]] = defaultdict(list)
+        for idx, ph in zip(multi_indices, partials):
+            if ph is not None:
+                by_partial[(sizes[idx], ph)].append(idx)
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("Stopped by user")
+
+        need_full = [i for grp in by_partial.values() if len(grp) > 1 for i in grp]
+        if need_full:
+            fulls = list(pool.map(lambda i: _safe_hash(paths[i], partial=False), need_full))
+            for idx, fh in zip(need_full, fulls):
+                hashes[idx] = fh
+    return hashes
 
 
 def _merge_exact_and_visual_clusters(
     embeddings: np.ndarray,
-    hashes: list[str],
+    hashes: list[str | None],
     threshold: float,
 ) -> list[list[tuple[int, float]]]:
     """Ensure identical-byte photos always cluster together alongside DINOv2 visual clusters."""
@@ -48,7 +76,7 @@ def _merge_exact_and_visual_clusters(
 
     by_hash: dict[str, list[int]] = defaultdict(list)
     for idx, digest in enumerate(hashes):
-        if idx not in clustered:
+        if digest is not None and idx not in clustered:
             by_hash[digest].append(idx)
 
     exact_clusters: list[list[tuple[int, float]]] = []
@@ -128,7 +156,7 @@ def _score_and_rank_clusters(
                 "width": w,
                 "height": h,
                 "similarity": round(sim, 4),
-                "is_exact_match": hashes[idx] == anchor_hash and idx != member_pairs[0][0],
+                "is_exact_match": anchor_hash is not None and hashes[idx] == anchor_hash and idx != member_pairs[0][0],
                 "musiq_tech": q["musiq_tech"],
                 "musiq_ava": q["musiq_ava"],
                 "sharpness": q["sharpness"],
@@ -139,7 +167,7 @@ def _score_and_rank_clusters(
         duplicate_image_count += len(ranked)
         reclaimable_bytes += sum(it["size_bytes"] for it in ranked if not it["recommended_keep"])
         avg_sim = sum(it["similarity"] for it in ranked) / len(ranked)
-        is_exact_group = len({hashes[idx] for idx, _ in member_pairs}) == 1
+        is_exact_group = anchor_hash is not None and all(hashes[idx] == anchor_hash for idx, _ in member_pairs)
         clusters.append({
             "cluster_id": f"group_{group_idx}",
             "count": len(ranked),
@@ -200,13 +228,21 @@ def scan_duplicates(
                 _report("Checking image integrity", idx, len(all_images))
 
     if len(readable_paths) < 2:
+        surviving: list[Path] = []
+        surviving_sizes: list[int] = []
+        for p in readable_paths:
+            try:
+                surviving_sizes.append(p.stat().st_size)
+                surviving.append(p)
+            except OSError:
+                continue
         entry = {
             "root_dir": str(root),
-            "paths": readable_paths,
-            "dims": [dims_map[p] for p in readable_paths],
-            "sizes": [p.stat().st_size for p in readable_paths],
-            "hashes": _parallel_hashes(readable_paths),
-            "embeddings": np.empty((len(readable_paths), 768), dtype=np.float32),
+            "paths": surviving,
+            "dims": [dims_map[p] for p in surviving],
+            "sizes": surviving_sizes,
+            "hashes": _size_grouped_hashes(surviving, surviving_sizes, cancel_event=cancel_event),
+            "embeddings": np.empty((len(surviving), 768), dtype=np.float32),
             "scores": {},
         }
         with _CACHE_LOCK:
@@ -223,13 +259,25 @@ def scan_duplicates(
         progress_cb=lambda done, tot: _report("Extracting DINOv2 embeddings (all GPUs)", done, tot),
     )
 
-    _report("Hashing files", 0, len(valid_paths))
+    _report("Checking exact byte duplicates", 0, len(valid_paths))
+    keep_idx: list[int] = []
+    sizes: list[int] = []
+    for idx, p in enumerate(valid_paths):
+        try:
+            sizes.append(p.stat().st_size)
+            keep_idx.append(idx)
+        except OSError:
+            continue
+    if len(keep_idx) != len(valid_paths):
+        valid_paths = [valid_paths[i] for i in keep_idx]
+        embeddings = embeddings[keep_idx]
+
     entry = {
         "root_dir": str(root),
         "paths": valid_paths,
         "dims": [dims_map[p] for p in valid_paths],
-        "sizes": [p.stat().st_size for p in valid_paths],
-        "hashes": _parallel_hashes(valid_paths),
+        "sizes": sizes,
+        "hashes": _size_grouped_hashes(valid_paths, sizes, cancel_event=cancel_event),
         "embeddings": embeddings,
         "scores": {},
     }
@@ -250,5 +298,23 @@ def recluster_cached(
         entry = _EMBEDDING_CACHE.get(root_key)
     if entry is None:
         raise KeyError(f"No cached embeddings found for {root_key}. Run a duplicate scan first.")
+
+    # Drop files that were quarantined or deleted since the initial scan.
+    live_idx = [i for i, p in enumerate(entry["paths"]) if p.is_file()]
+    if len(live_idx) != len(entry["paths"]):
+        live_paths = [entry["paths"][i] for i in live_idx]
+        live_set = set(live_paths)
+        entry = {
+            "root_dir": entry["root_dir"],
+            "paths": live_paths,
+            "dims": [entry["dims"][i] for i in live_idx],
+            "sizes": [entry["sizes"][i] for i in live_idx],
+            "hashes": [entry["hashes"][i] for i in live_idx],
+            "embeddings": entry["embeddings"][live_idx],
+            "scores": {p: s for p, s in entry["scores"].items() if p in live_set},
+        }
+        with _CACHE_LOCK:
+            _EMBEDDING_CACHE[root_key] = entry
+
     mgr = manager or get_model_manager()
     return _score_and_rank_clusters(entry, threshold=threshold, manager=mgr)

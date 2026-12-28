@@ -1,10 +1,18 @@
+import json
 import subprocess
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 
-from app.services.video_upscale import compute_video_target_size, probe_video, upscale_video
+from app.services.video_upscale import (
+    compute_video_target_size,
+    probe_video,
+    upscale_video,
+    upscale_video_folder,
+)
 
 
 class _StubVideoUpscaler:
@@ -80,3 +88,67 @@ def test_probe_and_upscale_video_fast_and_slow_preserves_audio(tmp_path: Path) -
         out_meta = probe_video(out)
         assert (out_meta["width"], out_meta["height"]) == (640, 480)
         assert out_meta["has_audio"] is True
+
+
+def test_probe_video_falls_back_from_zero_avg_frame_rate(tmp_path: Path, monkeypatch) -> None:
+    dummy = tmp_path / "vfr.mp4"
+    dummy.write_bytes(b"fake")
+    payload = {
+        "streams": [
+            {
+                "codec_type": "video",
+                "width": 640,
+                "height": 480,
+                "avg_frame_rate": "0/0",
+                "r_frame_rate": "24000/1001",
+                "duration": "2.0",
+            }
+        ],
+        "format": {"duration": "2.0"},
+    }
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr=""),
+    )
+    meta = probe_video(dummy)
+    assert meta["fps_str"] == "24000/1001"
+    assert abs(meta["fps"] - 23.976) < 0.01
+
+
+def test_upscale_video_folder_batch_and_cancel(tmp_path: Path) -> None:
+    folder = tmp_path / "videos"
+    folder.mkdir()
+    _make_sample_video(folder / "clip1.mp4", size="160x120", duration="0.3")
+    _make_sample_video(folder / "clip2.mp4", size="160x120", duration="0.3")
+
+    res = upscale_video_folder(
+        folder,
+        preset="fast",
+        mode="4x",
+        codec="libx264",
+        manager=_StubManager(),
+    )
+    assert res["total_videos"] == 2
+    assert res["upscaled_count"] == 2
+    assert res["error_count"] == 0
+    assert all(Path(r["output_path"]).is_file() for r in res["results"])
+
+    # Pre-cancelled event skips remaining videos cleanly.
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+
+    def _cb(**_fields):
+        pass
+
+    _cb.cancel_event = cancel_ev  # type: ignore[attr-defined]
+    cancelled = upscale_video_folder(
+        folder,
+        preset="fast",
+        mode="4x",
+        codec="libx264",
+        progress_cb=_cb,
+        manager=_StubManager(),
+    )
+    assert cancelled["cancelled"] is True
+    assert cancelled["upscaled_count"] == 0

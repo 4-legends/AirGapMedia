@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 
 from app.config import OUTPUTS_DIR, UPSCALED_DIR_NAME, VIDEO_EXTENSIONS
+from app.media import iter_files, unique_path
 from app.models.manager import ModelManager, get_model_manager
 from app.models.upscaler_model import compute_target_size
 from app.services.jobs import JobCancelledError
@@ -67,6 +68,7 @@ def probe_video(path: Path | str) -> dict[str, Any]:
         capture_output=True,
         text=True,
         check=False,
+        timeout=15,
     )
     if proc.returncode != 0:
         raise ValueError(f"ffprobe failed on {src.name}: {proc.stderr.strip()}")
@@ -97,16 +99,20 @@ def probe_video(path: Path | str) -> dict[str, Any]:
     if abs(rotation) % 180 == 90:
         width, height = height, width
 
-    fps_str = vstream.get("avg_frame_rate") or vstream.get("r_frame_rate") or "30/1"
-    try:
-        fps_frac = Fraction(fps_str)
-        fps = float(fps_frac) if fps_frac > 0 else 30.0
-    except (ValueError, ZeroDivisionError):
-        fps_str = "30/1"
-        fps = 30.0
-    if fps <= 0 or fps > 240:
-        fps_str = "30/1"
-        fps = 30.0
+    fps_str = "30/1"
+    fps = 30.0
+    for cand in (vstream.get("avg_frame_rate"), vstream.get("r_frame_rate")):
+        if not cand or cand == "0/0":
+            continue
+        try:
+            fps_frac = Fraction(cand)
+            val = float(fps_frac)
+        except (ValueError, ZeroDivisionError):
+            continue
+        if 0 < val <= 240:
+            fps_str = cand
+            fps = val
+            break
 
     duration = float((info.get("format") or {}).get("duration") or vstream.get("duration") or 0.0)
     nb_frames_raw = vstream.get("nb_frames")
@@ -129,17 +135,6 @@ def probe_video(path: Path | str) -> dict[str, Any]:
         "has_audio": astream is not None,
         "audio_codec": audio_codec,
     }
-
-
-def _unique_output_path(dest: Path) -> Path:
-    if not dest.exists():
-        return dest
-    idx = 1
-    while True:
-        cand = dest.with_name(f"{dest.stem}_{idx}{dest.suffix}")
-        if not cand.exists():
-            return cand
-        idx += 1
 
 
 def _codec_args(codec: str, preset: str) -> list[str]:
@@ -175,7 +170,7 @@ def upscale_video(
     meta = probe_video(src)
     in_w, in_h = meta["width"], meta["height"]
 
-    if not enhance_existing_4k and max(in_w, in_h) >= 3840:
+    if mode == "4k" and not enhance_existing_4k and max(in_w, in_h) >= 3840:
         return {
             "input_path": str(src),
             "output_path": None,
@@ -198,7 +193,7 @@ def upscale_video(
             out_dir = OUTPUTS_DIR / "upscaled_4k"
         out_dir.mkdir(parents=True, exist_ok=True)
         tag = f"{mode}_{preset}"
-        dest = _unique_output_path(out_dir / f"{src.stem}_{tag}.mp4")
+        dest = unique_path(out_dir / f"{src.stem}_{tag}.mp4")
     else:
         dest = Path(output_path).resolve()
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -317,7 +312,13 @@ def upscale_video(
             err_msg = (dec_err.read().decode("utf-8", "ignore") + "\n" + enc_err.read().decode("utf-8", "ignore")).strip()
             dest.unlink(missing_ok=True)
             raise RuntimeError(f"ffmpeg video upscale failed (dec={dec_rc}, enc={enc_rc}): {err_msg}")
-    except Exception:
+    except Exception as exc:
+        for pipe in (dec_proc.stdout, enc_proc.stdin):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
         for proc in (dec_proc, enc_proc):
             if proc.poll() is None:
                 proc.terminate()
@@ -325,7 +326,13 @@ def upscale_video(
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+                    proc.wait(timeout=5)
         dest.unlink(missing_ok=True)
+        if isinstance(exc, BrokenPipeError):
+            dec_err.seek(0)
+            enc_err.seek(0)
+            err_msg = (dec_err.read().decode("utf-8", "ignore") + "\n" + enc_err.read().decode("utf-8", "ignore")).strip()
+            raise RuntimeError(f"ffmpeg video encoder exited early: {err_msg or exc}") from exc
         raise
     finally:
         dec_err.close()
@@ -348,4 +355,97 @@ def upscale_video(
         "mode": mode,
         "skipped": False,
         "elapsed_sec": elapsed,
+    }
+
+
+def upscale_video_folder(
+    folder_path: Path | str,
+    preset: str = "fast",
+    mode: str = "4k",
+    codec: str = "hevc_nvenc",
+    enhance_existing_4k: bool = False,
+    progress_cb: Callable[..., None] | None = None,
+    manager: ModelManager | None = None,
+) -> dict[str, Any]:
+    """Batch upscale all videos inside folder_path into <folder>/_upscaled_4k/."""
+    root = Path(folder_path).resolve()
+    if not root.is_dir():
+        raise ValueError(f"Directory does not exist: {root}")
+
+    out_root = root / UPSCALED_DIR_NAME
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    video_files = [p for p in iter_files(root, skip_junk_dirs=True) if is_video_file(p)]
+    total = len(video_files)
+    if progress_cb is not None:
+        progress_cb(stage="Scanning videos in folder", current=0, total=total)
+
+    reserved: set[Path] = set()
+    tag = f"{mode}_{preset}"
+    work_pairs: list[tuple[Path, Path]] = []
+    for src in video_files:
+        rel = src.relative_to(root)
+        cand = (out_root / rel).with_name(f"{rel.stem}_{tag}.mp4")
+        work_pairs.append((src, unique_path(cand, reserved)))
+
+    mgr = manager or get_model_manager()
+    cancel_event = getattr(progress_cb, "cancel_event", None)
+    results: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    t0 = time.perf_counter()
+
+    for idx, (src, dest) in enumerate(work_pairs, start=1):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+
+        def _vid_progress(**fields: Any) -> None:
+            if progress_cb is None:
+                return
+            sub_stage = fields.get("stage", "Upscaling video")
+            sub_cur = fields.get("current", 0)
+            sub_tot = fields.get("total", 0)
+            frame_info = f" · frame {sub_cur}/{sub_tot}" if sub_tot else ""
+            progress_cb(
+                stage=f"Video {idx}/{total}: {src.name} ({sub_stage}{frame_info})",
+                current=idx - 1,
+                total=total,
+            )
+
+        if cancel_event is not None:
+            _vid_progress.cancel_event = cancel_event  # type: ignore[attr-defined]
+            _vid_progress.is_cancelled = cancel_event.is_set  # type: ignore[attr-defined]
+
+        try:
+            res = upscale_video(
+                src,
+                output_path=dest,
+                preset=preset,
+                mode=mode,
+                codec=codec,
+                enhance_existing_4k=enhance_existing_4k,
+                progress_cb=_vid_progress,
+                manager=mgr,
+            )
+            results.append(res)
+        except JobCancelledError:
+            break
+        except Exception as exc:
+            errors.append({"path": str(src), "error": str(exc)})
+
+        if progress_cb is not None:
+            progress_cb(stage=f"Completed video {idx}/{total}: {src.name}", current=idx, total=total)
+
+    skipped_count = sum(1 for r in results if r.get("skipped"))
+    upscaled_count = len(results) - skipped_count
+    return {
+        "folder_path": str(root),
+        "output_dir": str(out_root),
+        "total_videos": total,
+        "upscaled_count": upscaled_count,
+        "skipped_count": skipped_count,
+        "error_count": len(errors),
+        "cancelled": bool(cancel_event is not None and cancel_event.is_set()),
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "results": results,
+        "errors": errors,
     }

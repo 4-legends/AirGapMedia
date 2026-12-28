@@ -1,5 +1,8 @@
 from pathlib import Path
 
+import pytest
+
+from app.media import iter_files
 from app.quarantine import (
     list_quarantine,
     move_to_quarantine,
@@ -80,3 +83,69 @@ def test_quarantine_restore_creates_missing_parent_and_purge(tmp_path: Path) -> 
     assert purged["purged_bytes"] == 4
     assert not qpath_b.exists()
     assert list_quarantine(root)["count"] == 0
+
+
+def test_quarantine_rejects_symlinks_and_iter_files_skips_them(tmp_path: Path) -> None:
+    root = tmp_path / "backup"
+    root.mkdir()
+    real = root / "real.txt"
+    real.write_text("keep-me", encoding="utf-8")
+    link = root / "alias.txt"
+    link.symlink_to(real)
+
+    assert iter_files(root) == [real]
+
+    res = move_to_quarantine(root, [link])
+    assert res["moved_count"] == 0
+    assert len(res["errors"]) == 1
+    assert "symlink" in res["errors"][0]["error"].lower()
+    assert real.is_file() and link.is_symlink()
+
+
+def test_corrupt_manifest_raises_instead_of_wiping_history(tmp_path: Path) -> None:
+    root = tmp_path / "backup"
+    qdir = root / "_quarantine"
+    qdir.mkdir(parents=True)
+    (qdir / "manifest.json").write_text("{corrupt json", encoding="utf-8")
+    f = root / "a.tmp"
+    f.write_bytes(b"data")
+
+    with pytest.raises(RuntimeError, match="Corrupt"):
+        list_quarantine(root)
+    with pytest.raises(RuntimeError, match="Corrupt"):
+        move_to_quarantine(root, [f])
+    assert f.is_file()
+
+
+def test_quarantine_category_filter_pagination_and_purge_all_guard(tmp_path: Path) -> None:
+    root = tmp_path / "backup"
+    root.mkdir()
+    files = []
+    cats = {}
+    for i in range(4):
+        f = root / f"f{i}.tmp"
+        f.write_bytes(b"x" * (i + 1))
+        files.append(f)
+        cats[str(f)] = "system_junk" if i < 2 else "temp_cache"
+
+    move_to_quarantine(root, files, categories=cats)
+
+    page1 = list_quarantine(root, page=1, page_size=2)
+    assert page1["total_count"] == 4
+    assert len(page1["items"]) == 2
+    assert page1["counts_by_category"] == {"system_junk": 2, "temp_cache": 2}
+
+    # Calling purge_quarantine with no filters and purge_all=False must delete nothing.
+    noop = purge_quarantine(root)
+    assert noop["purged_count"] == 0
+    assert list_quarantine(root)["total_count"] == 4
+
+    # Restore only system_junk by category.
+    restored = restore_from_quarantine(root, category="system_junk")
+    assert restored["restored_count"] == 2
+    assert list_quarantine(root)["total_count"] == 2
+
+    # Explicit purge_all=True purges remaining temp_cache entries.
+    purged = purge_quarantine(root, purge_all=True)
+    assert purged["purged_count"] == 2
+    assert list_quarantine(root)["total_count"] == 0

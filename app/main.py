@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app.config import OUTPUTS_DIR, STATIC_DIR
-from app.media import is_path_within, load_image_rgb, make_thumbnail_bytes
+from app.media import is_path_within, load_image_rgb, make_thumbnail_bytes, probe_image, unique_path
 from app.models.manager import get_model_manager
 from app.quarantine import (
     list_quarantine,
@@ -25,8 +26,8 @@ from app.quarantine import (
 from app.services.duplicates import recluster_cached, scan_duplicates
 from app.services.jobs import JobBusyError, get_job_store
 from app.services.triage import scan_backup
-from app.services.upscale import upscale_folder, upscale_single_file, upscale_uploaded_bytes
-from app.services.video_upscale import is_video_file, upscale_video
+from app.services.upscale import upscale_folder, upscale_single_file
+from app.services.video_upscale import is_video_file, upscale_video, upscale_video_folder
 
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
@@ -68,6 +69,27 @@ def _require_dir(raw_path: str) -> Path:
     if not p.is_dir():
         raise HTTPException(status_code=400, detail=f"Directory does not exist: {raw_path}")
     return register_allowed_root(p)
+
+
+async def _save_upload_streamed(file: UploadFile, fallback_name: str) -> Path:
+    """Stream an UploadFile to OUTPUTS_DIR/uploads in 1 MB chunks to avoid unbounded RAM spikes."""
+    safe_name = Path(file.filename or fallback_name).name
+    uploads_dir = OUTPUTS_DIR / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    saved = uploads_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
+    written = 0
+    try:
+        with saved.open("wb") as out:
+            while chunk := await file.read(1024 * 1024):
+                out.write(chunk)
+                written += len(chunk)
+    except Exception:
+        saved.unlink(missing_ok=True)
+        raise
+    if written == 0:
+        saved.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    return saved
 
 
 class TriageScanRequest(BaseModel):
@@ -194,19 +216,21 @@ async def api_upscale_upload(
         raise HTTPException(status_code=400, detail="variant must be 'quality' or 'deblur'")
     if output_format.lower() not in {"png", "jpg", "jpeg", "webp"}:
         raise HTTPException(status_code=400, detail="output_format must be png, jpg, jpeg, or webp")
-    content = await file.read()
-    if not content:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    saved_input = await _save_upload_streamed(file, "upload.png")
+    if await run_in_threadpool(probe_image, saved_input) is None:
+        saved_input.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Uploaded file is corrupt or not a supported image format")
     try:
         kind = "deblur_single" if variant == "deblur" else "upscale_single"
         result = await _run_exclusive(
             kind,
-            upscale_uploaded_bytes,
-            file.filename or "upload.png",
-            content,
+            upscale_single_file,
+            saved_input,
+            None,
             mode,
             output_format,
             enhance_existing_4k,
+            None,
             None,
             variant,
         )
@@ -258,27 +282,79 @@ async def api_upscale_path(req: UpscalePathRequest) -> dict[str, Any]:
     raise HTTPException(status_code=400, detail=f"Path does not exist: {req.path}")
 
 
-@app.post("/api/upscale/video")
-async def api_upscale_video(req: UpscaleVideoRequest) -> dict[str, Any]:
-    target = Path(req.path).expanduser()
-    if not target.is_file():
-        raise HTTPException(status_code=400, detail=f"Video file does not exist: {req.path}")
-    resolved = target.resolve()
-    if not is_video_file(resolved):
-        raise HTTPException(status_code=400, detail=f"Unsupported video extension: {resolved.suffix}")
-    register_allowed_root(resolved.parent)
+@app.post("/api/upscale/video/upload")
+async def api_upscale_video_upload(
+    file: UploadFile = File(...),
+    preset: str = Form("fast"),
+    mode: str = Form("4k"),
+    codec: str = Form("hevc_nvenc"),
+    enhance_existing_4k: bool = Form(True),
+) -> dict[str, Any]:
+    if preset not in {"fast", "slow"}:
+        raise HTTPException(status_code=400, detail="preset must be 'fast' or 'slow'")
+    if mode not in {"4k", "4x"}:
+        raise HTTPException(status_code=400, detail="mode must be '4k' or '4x'")
+    if codec not in {"hevc_nvenc", "h264_nvenc", "libx264"}:
+        raise HTTPException(status_code=400, detail="codec must be 'hevc_nvenc', 'h264_nvenc', or 'libx264'")
+    safe_name = Path(file.filename or "upload.mp4").name
+    if not is_video_file(Path(safe_name)):
+        raise HTTPException(status_code=400, detail=f"Unsupported video extension: {Path(safe_name).suffix}")
+    saved_input = await _save_upload_streamed(file, "upload.mp4")
+    out_dir = OUTPUTS_DIR / "upscaled_4k"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dest = unique_path(out_dir / f"{saved_input.stem}_{mode}_{preset}.mp4")
     job = get_job_store().run_in_background(
         "upscale_video",
         lambda cb: upscale_video(
-            resolved,
-            preset=req.preset,
-            mode=req.mode,
-            codec=req.codec,
-            enhance_existing_4k=req.enhance_existing_4k,
+            saved_input,
+            output_path=dest,
+            preset=preset,
+            mode=mode,
+            codec=codec,
+            enhance_existing_4k=enhance_existing_4k,
             progress_cb=cb,
         ),
     )
     return {"mode": "video", **job}
+
+
+@app.post("/api/upscale/video")
+async def api_upscale_video(req: UpscaleVideoRequest) -> dict[str, Any]:
+    target = Path(req.path).expanduser()
+    if target.is_dir():
+        root = register_allowed_root(target)
+        job = get_job_store().run_in_background(
+            "upscale_video_batch",
+            lambda cb: upscale_video_folder(
+                root,
+                preset=req.preset,
+                mode=req.mode,
+                codec=req.codec,
+                enhance_existing_4k=req.enhance_existing_4k,
+                progress_cb=cb,
+            ),
+        )
+        return {"mode": "video_batch", **job}
+
+    if target.is_file():
+        resolved = target.resolve()
+        if not is_video_file(resolved):
+            raise HTTPException(status_code=400, detail=f"Unsupported video extension: {resolved.suffix}")
+        register_allowed_root(resolved.parent)
+        job = get_job_store().run_in_background(
+            "upscale_video",
+            lambda cb: upscale_video(
+                resolved,
+                preset=req.preset,
+                mode=req.mode,
+                codec=req.codec,
+                enhance_existing_4k=req.enhance_existing_4k,
+                progress_cb=cb,
+            ),
+        )
+        return {"mode": "video", **job}
+
+    raise HTTPException(status_code=400, detail=f"Path does not exist: {req.path}")
 
 
 @app.get("/api/image")
@@ -349,8 +425,10 @@ async def api_quarantine_list(
     page: int | None = Query(None, ge=1),
     page_size: int = Query(100, ge=1, le=500),
 ) -> dict[str, Any]:
-    root = _require_dir(root_dir)
-    return await run_in_threadpool(list_quarantine, root, category, page, page_size)
+    p = Path(root_dir).expanduser()
+    if not p.is_dir():
+        raise HTTPException(status_code=400, detail=f"Directory does not exist: {root_dir}")
+    return await run_in_threadpool(list_quarantine, p.resolve(), category, page, page_size)
 
 
 @app.post("/api/quarantine/restore")
@@ -371,7 +449,15 @@ async def api_quarantine_purge(req: QuarantinePurgeRequest) -> dict[str, Any]:
     if not req.confirm:
         raise HTTPException(status_code=400, detail="Explicit confirm=true is required to permanently delete files")
     root = _require_dir(req.root_dir)
-    return await _run_exclusive("quarantine_purge", purge_quarantine, root, req.entry_ids, req.category)
+    purge_all = req.entry_ids is None and not req.category
+    return await _run_exclusive(
+        "quarantine_purge",
+        purge_quarantine,
+        root,
+        req.entry_ids,
+        req.category,
+        purge_all,
+    )
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

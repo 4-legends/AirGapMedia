@@ -169,7 +169,6 @@
           <button class="mode-pill active" data-mode="upload" type="button">Single Upload</button>
           <button class="mode-pill" data-mode="single_path" type="button">Single File Path</button>
           <button class="mode-pill" data-mode="batch_folder" type="button">Batch Folder</button>
-          <button class="mode-pill" data-mode="video" type="button">Video to 4K</button>
         </div>
 
         <div id="up-upload-box" class="dropzone">
@@ -183,11 +182,12 @@
         </div>
 
         <div class="row wrap" style="margin-top: 12px;">
-          <div id="up-image-task-field" class="field">
-            <label for="up-image-variant">Image Task</label>
-            <select id="up-image-variant">
-              <option value="quality" selected>Upscale to 4K (RealESRGAN_x4plus)</option>
-              <option value="deblur">Fix Blurry Image (1x_DeBLR)</option>
+          <div id="up-task-field" class="field">
+            <label for="up-task">Task</label>
+            <select id="up-task">
+              <option value="image_4k" selected>Upscale Image to 4K (RealESRGAN_x4plus)</option>
+              <option value="image_deblur">Fix Blurry Image (1x_DeBLR)</option>
+              <option value="video_4k">Upscale Video to 4K (ffmpeg + RealESRGAN)</option>
             </select>
           </div>
           <div id="up-target-mode-field" class="field">
@@ -280,6 +280,7 @@
           </thead>
           <tbody id="up-batch-tbody"></tbody>
         </table>
+        <div id="up-batch-pagination" class="pagination hidden"></div>
       </div>
     </section>
   </main>

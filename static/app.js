@@ -15,6 +15,9 @@ const state = {
   dupGroupStatus: new Map(),
   dupDecisions: new Map(),
   upscaleMode: "upload",
+  batchData: null,
+  batchIsVideo: false,
+  batchPage: 1,
   quarantineItems: [],
   quarantineTotal: 0,
   quarantineFilteredCount: 0,
@@ -150,7 +153,7 @@ async function refreshStatus() {
     $("status-text").textContent = `${modeTag} · ${gpuName} · ${st.cpu_workers} CPU · ${cachedCount}/${totalModels} Models${busy}`;
     document.querySelector("#status-badge .dot").style.background = st.active_job ? "var(--warn)" : "var(--good)";
     const globalStop = $("global-stop-btn");
-    if (st.active_job) {
+    if (st.active_job && st.active_job.cancellable !== false) {
       globalStop.classList.remove("hidden");
       globalStop.disabled = Boolean(st.active_job.cancel_requested);
       globalStop.textContent = st.active_job.cancel_requested ? "Stopping..." : "Stop Task";
@@ -321,7 +324,7 @@ function renderTriage() {
     const checked = state.triageSelected.has(it.path) ? "checked" : "";
     const previewHtml = it.is_image && it.category !== "corrupt_media"
       ? `<img class="thumb" src="${imageUrl(it.path, 1)}" loading="lazy" alt="" />`
-      : `<div class="file-badge">${(it.name.split(".").pop() || "FILE").slice(0, 5).toUpperCase()}</div>`;
+      : `<div class="file-badge">${esc((it.name.split(".").pop() || "FILE").slice(0, 5).toUpperCase())}</div>`;
     const badgeCls = it.action === "discard" ? "badge-discard" : it.action === "review" ? "badge-review" : "badge-keep";
     const confTxt = it.confidence < 1.0 ? ` (${Math.round(it.confidence * 100)}%)` : "";
 
@@ -458,6 +461,9 @@ $("dup-scan-btn").addEventListener("click", async () => {
 
 $("dup-recluster-btn").addEventListener("click", async () => {
   if (!state.dupData) return;
+  const btn = $("dup-recluster-btn");
+  btn.disabled = true;
+  btn.textContent = "Re-clustering...";
   try {
     const result = await apiJson("/api/duplicates/recluster", {
       method: "POST",
@@ -467,6 +473,9 @@ $("dup-recluster-btn").addEventListener("click", async () => {
     loadDuplicateResult(result);
   } catch (err) {
     showToast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Re-cluster";
   }
 });
 
@@ -749,7 +758,10 @@ $("quarantine-dups-btn").addEventListener("click", async () => {
     const movedSet = new Set(res.moved.map((m) => m.original_path));
     for (const p of movedSet) state.dupDecisions.delete(p);
     state.dupData.clusters = state.dupData.clusters
-      .map((g) => ({ ...g, items: g.items.filter((it) => !movedSet.has(it.path)) }))
+      .map((g) => {
+        const items = g.items.filter((it) => !movedSet.has(it.path));
+        return { ...g, items, count: items.length };
+      })
       .filter((g) => g.items.length >= 2);
     state.dupData.cluster_count = state.dupData.clusters.length;
     renderDuplicates();
@@ -760,23 +772,45 @@ $("quarantine-dups-btn").addEventListener("click", async () => {
 });
 
 // --- TAB 3: 4K UPSCALER & DEBLUR ---
+function defaultUploadPrompt() {
+  return $("up-task").value === "video_4k"
+    ? "Drop or select a video (MP4, MOV, M4V, MKV, AVI, WebM, 3GP)"
+    : "Drop or select an image (JPG, PNG, WebP, HEIC)";
+}
+
 function syncUpscalerControls() {
-  const isVideo = state.upscaleMode === "video";
-  const isDeblur = !isVideo && $("up-image-variant").value === "deblur";
+  const task = $("up-task").value;
+  const isVideo = task === "video_4k";
+  const isDeblur = task === "image_deblur";
   $("up-upload-box").classList.toggle("hidden", state.upscaleMode !== "upload");
   $("up-path-box").classList.toggle("hidden", state.upscaleMode === "upload");
-  $("up-image-task-field").classList.toggle("hidden", isVideo);
   $("up-target-mode-field").classList.toggle("hidden", isDeblur);
   $("up-enhance-4k-field").classList.toggle("hidden", isDeblur);
   $("up-format-field").classList.toggle("hidden", isVideo);
   $("up-video-preset-field").classList.toggle("hidden", !isVideo);
   $("up-video-codec-field").classList.toggle("hidden", !isVideo);
-  $("up-run-btn").textContent = isDeblur ? "Fix Blurry Image" : "Upscale to 4K";
+  $("up-run-btn").textContent = isDeblur
+    ? "Fix Blurry Image"
+    : isVideo
+      ? "Upscale Video to 4K"
+      : "Upscale to 4K";
+
+  const fileInput = $("up-file-input");
+  const wantAccept = isVideo
+    ? "video/*,.mp4,.mov,.m4v,.mkv,.avi,.webm,.3gp"
+    : "image/*,.heic,.heif";
+  if (fileInput.accept !== wantAccept) {
+    fileInput.accept = wantAccept;
+    fileInput.value = "";
+    $("up-file-label").textContent = defaultUploadPrompt();
+  }
 
   if (state.upscaleMode === "batch_folder") {
     const outSub = isDeblur ? "_deblurred" : "_upscaled_4k";
-    $("up-path-label").textContent = `Folder Path (outputs into <folder>/${outSub}/)`;
-    $("up-path-input").placeholder = "/path/to/photos";
+    $("up-path-label").textContent = isVideo
+      ? `Video Folder Path (outputs MP4s into <folder>/${outSub}/)`
+      : `Folder Path (outputs into <folder>/${outSub}/)`;
+    $("up-path-input").placeholder = isVideo ? "/path/to/videos" : "/path/to/photos";
   } else if (isVideo) {
     $("up-path-label").textContent = "Video File Path (outputs MP4 into <folder>/_upscaled_4k/)";
     $("up-path-input").placeholder = "/path/to/old_video.mp4";
@@ -794,16 +828,18 @@ document.querySelectorAll(".mode-pill").forEach((pill) => {
     syncUpscalerControls();
   });
 });
-$("up-image-variant").addEventListener("change", syncUpscalerControls);
+$("up-task").addEventListener("change", syncUpscalerControls);
 
 $("up-file-input").addEventListener("change", (e) => {
   const f = e.target.files?.[0];
-  $("up-file-label").textContent = f ? `Selected: ${f.name} (${formatBytes(f.size)})` : "Drop or select an image (JPG, PNG, WebP, HEIC)";
+  $("up-file-label").textContent = f ? `Selected: ${f.name} (${formatBytes(f.size)})` : defaultUploadPrompt();
 });
 
 $("up-run-btn").addEventListener("click", async () => {
-  const variant = $("up-image-variant").value;
-  const isDeblur = state.upscaleMode !== "video" && variant === "deblur";
+  const task = $("up-task").value;
+  const isVideo = task === "video_4k";
+  const isDeblur = task === "image_deblur";
+  const variant = isDeblur ? "deblur" : "quality";
   const mode = isDeblur ? "1x" : $("up-target-mode").value;
   const outputFormat = $("up-format").value;
   const enhance = isDeblur ? true : $("up-enhance-4k").checked;
@@ -814,7 +850,39 @@ $("up-run-btn").addEventListener("click", async () => {
   $("up-video-result").classList.add("hidden");
 
   try {
-    if (state.upscaleMode === "upload") {
+    if (isVideo) {
+      const preset = $("up-video-preset").value;
+      const codec = $("up-video-codec").value;
+      if (state.upscaleMode === "upload") {
+        const file = $("up-file-input").files?.[0];
+        if (!file) throw new Error("Choose a video file to upload");
+        const form = new FormData();
+        form.append("file", file);
+        form.append("preset", preset);
+        form.append("mode", mode);
+        form.append("codec", codec);
+        form.append("enhance_existing_4k", String(enhance));
+        updateProgressUI("up", { stage: "Uploading video...", current: 0, total: 1 });
+        const data = await apiJson("/api/upscale/video/upload", { method: "POST", body: form });
+        const res = await pollJob(data.job_id, (j) => updateProgressUI("up", j));
+        $("up-progress").classList.add("hidden");
+        if (res) showVideoUpscale(res);
+      } else {
+        const targetPath = $("up-path-input").value.trim();
+        if (!targetPath) throw new Error("Enter a video file or folder path");
+        const data = await apiJson("/api/upscale/video", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: targetPath, preset, mode, codec, enhance_existing_4k: enhance }),
+        });
+        const res = await pollJob(data.job_id, (j) => updateProgressUI("up", j));
+        $("up-progress").classList.add("hidden");
+        if (res) {
+          if (data.mode === "video_batch") showBatchUpscale(res, true);
+          else showVideoUpscale(res);
+        }
+      }
+    } else if (state.upscaleMode === "upload") {
       const file = $("up-file-input").files?.[0];
       if (!file) throw new Error("Choose an image file to upload");
       const form = new FormData();
@@ -828,19 +896,6 @@ $("up-run-btn").addEventListener("click", async () => {
       const data = await apiJson("/api/upscale/upload", { method: "POST", body: form });
       $("up-progress").classList.add("hidden");
       showSingleUpscale(data.result);
-    } else if (state.upscaleMode === "video") {
-      const targetPath = $("up-path-input").value.trim();
-      if (!targetPath) throw new Error("Enter a video file path");
-      const preset = $("up-video-preset").value;
-      const codec = $("up-video-codec").value;
-      const data = await apiJson("/api/upscale/video", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: targetPath, preset, mode, codec, enhance_existing_4k: enhance }),
-      });
-      const res = await pollJob(data.job_id, (j) => updateProgressUI("up", j));
-      $("up-progress").classList.add("hidden");
-      if (res) showVideoUpscale(res);
     } else {
       const targetPath = $("up-path-input").value.trim();
       if (!targetPath) throw new Error("Enter a file or folder path");
@@ -852,7 +907,7 @@ $("up-run-btn").addEventListener("click", async () => {
       if (data.mode === "batch") {
         const res = await pollJob(data.job_id, (j) => updateProgressUI("up", j));
         $("up-progress").classList.add("hidden");
-        if (res) showBatchUpscale(res);
+        if (res) showBatchUpscale(res, false);
       } else {
         $("up-progress").classList.add("hidden");
         showSingleUpscale(data.result);
@@ -907,7 +962,17 @@ function showSingleUpscale(res) {
   setCompareSplit(50);
 }
 
-function showBatchUpscale(res) {
+function showBatchUpscale(res, isVideo = false) {
+  state.batchData = res;
+  state.batchIsVideo = isVideo;
+  state.batchPage = 1;
+  renderBatchUpscale();
+}
+
+function renderBatchUpscale() {
+  const res = state.batchData;
+  if (!res) return;
+  const isVideo = state.batchIsVideo;
   $("up-batch-result").classList.remove("hidden");
   $("up-batch-meta").innerHTML = `
     <span>Processed: <strong>${res.upscaled_count}</strong></span>
@@ -915,22 +980,39 @@ function showBatchUpscale(res) {
     <span>Errors: <strong>${res.error_count}</strong></span>
     <span>Output: <code>${esc(res.output_dir)}</code></span>
   `;
+
+  const allRows = res.results || [];
+  const totalPages = Math.max(1, Math.ceil(allRows.length / TRIAGE_PAGE_SIZE));
+  if (state.batchPage > totalPages) state.batchPage = totalPages;
+  const start = (state.batchPage - 1) * TRIAGE_PAGE_SIZE;
+  const pageRows = allRows.slice(start, start + TRIAGE_PAGE_SIZE);
+
   const tbody = $("up-batch-tbody");
   tbody.innerHTML = "";
   const frag = document.createDocumentFragment();
-  for (const r of res.results) {
+  for (const r of pageRows) {
     const tr = document.createElement("tr");
     const previewSrc = r.output_path || r.input_path;
     const name = r.input_path.split("/").pop();
+    const previewCell = isVideo
+      ? `<div class="file-badge">${esc((name.split(".").pop() || "VID").slice(0, 5).toUpperCase())}</div>`
+      : `<img class="thumb" src="${imageUrl(previewSrc, 1)}" loading="lazy" alt="" />`;
+    const actionCell = !r.output_path
+      ? "-"
+      : isVideo
+        ? `<a class="btn btn-secondary btn-sm" href="/api/download?path=${encodeURIComponent(r.output_path)}" download>Download</a>`
+        : `<button class="btn btn-secondary btn-sm batch-compare-btn" type="button">Compare</button>`;
+
     tr.innerHTML = `
-      <td><img class="thumb" src="${imageUrl(previewSrc, 1)}" loading="lazy" alt="" /></td>
+      <td>${previewCell}</td>
       <td>${esc(name)}</td>
       <td>${r.input_width}&times;${r.input_height}</td>
       <td>${r.skipped ? `<span class="muted">${esc(r.reason)}</span>` : `${r.output_width}&times;${r.output_height}`}</td>
       <td>${r.elapsed_sec}s</td>
-      <td>${r.output_path ? `<button class="btn btn-secondary btn-sm batch-compare-btn" type="button">Compare</button>` : "-"}</td>
+      <td>${actionCell}</td>
     `;
-    tr.querySelector("img.thumb").addEventListener("click", () => openLightbox(previewSrc, name));
+    const thumb = tr.querySelector("img.thumb");
+    if (thumb) thumb.addEventListener("click", () => openLightbox(previewSrc, name));
     const cmpBtn = tr.querySelector(".batch-compare-btn");
     if (cmpBtn) {
       cmpBtn.addEventListener("click", () => {
@@ -941,6 +1023,10 @@ function showBatchUpscale(res) {
     frag.appendChild(tr);
   }
   tbody.appendChild(frag);
+  renderPagination($("up-batch-pagination"), state.batchPage, totalPages, allRows.length, TRIAGE_PAGE_SIZE, (p) => {
+    state.batchPage = p;
+    renderBatchUpscale();
+  });
 }
 
 // Interactive Before/After split slider

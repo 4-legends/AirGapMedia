@@ -6,6 +6,7 @@ __pycache__/
 /outputs/
 _quarantine/
 _upscaled_4k/
+_deblurred/
 *.pth
 *.safetensors
 .DS_Store

@@ -1,29 +1,31 @@
 # AirGapMedia
 
-A 100% local, privacy-preserving Web UI (`127.0.0.1:8000`) for cleaning phone backups, picking the sharpest duplicate photos, and upscaling images to 4K on your own GPU—with zero outbound telemetry, zero cloud APIs, and zero external browser CDNs.
+A 100% local, privacy-preserving Web UI (`127.0.0.1:8000`) for cleaning phone backups, picking the sharpest duplicate photos, deblurring blurry photos, and upscaling images and videos to 4K across all local GPUs—with zero outbound telemetry, zero cloud APIs, and zero external browser CDNs.
 
-## 3 Dedicated Tools & Task-Specific Models
+## 3 Dedicated Tools & 6 Task-Specific Local Models
 
 | Tool | Dedicated Local Model / Engine | Purpose |
 | :--- | :--- | :--- |
 | **1. Backup Triage** | `google/siglip2-base-patch16-384` + OpenCV + SHA-256 | Finds 0-byte/corrupt files, `.thumbnails`/`.trashed-*`/`.tmp` junk, `.apk` installers, exact SHA-256 duplicates, dark/blurry pocket shots, screenshots, and memes while protecting personal photos and receipts/documents. |
 | **2. Duplicate Image Picker** | `facebook/dinov2-base` + `pyiqa` (`musiq` & `musiq-ava`) | Clusters visually similar & burst shots (plus exact duplicates), scores technical quality + photographic aesthetics + sharpness + resolution + exposure, tags `#1 ★ AI Best Pick`, and lets you visually choose Keep vs. Discard. |
-| **3. 4K Image Upscaler** | `RealESRGAN_x4plus.safetensors` (`spandrel` tiled FP16 CUDA) | Upscales single uploads, single file paths, or whole folders (`_upscaled_4k/`) to 4K (`3840px` long edge) or native `4x`, preserving RGBA transparency and EXIF orientation without overwriting originals. |
+| **3. 4K Upscaler & Deblur** | `RealESRGAN_x4plus.safetensors`, `realesr-general-x4v3.pth`, `1x_DeBLR.pth` + `ffmpeg` | Upscales images (`_upscaled_4k/`), fixes blurry photos at native 1× (`_deblurred/`), and stream-upscales videos to 4K with **Fast** (`realesr-general-x4v3`) or **Slow / Old Video Restoration** (`RealESRGAN_x4plus` + temporal denoise). All three support single upload, single file path, and batch folder modes plus graceful Stop. |
 
 ## Phone Backup Format & Privacy Guarantees
 
-- **Full phone format support**: Handles iPhone `.heic`/`.heif` (via `pillow-heif`), Android `.jpg`/`.webp`, `.png`, `.bmp`, `.tiff`, `.apk`/`.xapk` installers, videos, and documents.
+- **Full phone format support**: Handles iPhone `.heic`/`.heif` (via `pillow-heif`), Android `.jpg`/`.webp`, `.png`, `.bmp`, `.tiff`, `.apk`/`.xapk` installers, videos (`.mp4`, `.mov`, `.m4v`, `.mkv`, `.avi`, `.webm`, `.3gp`), and documents.
 - **Reversible `_quarantine` safety**: Discarded files are moved into `<backup_root>/_quarantine/<batch_id>/` with an atomic `manifest.json` so any file can be restored in one click without overwriting newer files. Permanent purge requires explicit confirmation.
 - **Offline air-gap support**: Launch with `AIRGAP_MODE=1` after prefetching weights so `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, and local-only cache checks forbid any outbound network lookups.
+- **Multi-GPU & graceful Stop**: Enforces one heavy task at a time so scans/upscales use all GPUs and CPU cores; click **Stop** at any time to finish the current item/frame chunk and keep partial batch outputs.
 
 ## Setup & Launch
 
-1. Install Python dependencies (`uv` + Python 3.12):
+1. Install Python dependencies (`uv` + Python 3.12) and `ffmpeg` (required for video upscaling):
    ```bash
+   sudo apt install ffmpeg
    uv sync
    ```
 
-2. Prefetch all 4 task-specific local models once:
+2. Prefetch all 6 task-specific local models once:
    ```bash
    uv run python scripts/download_models.py
    ```

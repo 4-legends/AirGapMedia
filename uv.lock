@@ -66,7 +66,6 @@ dependencies = [
     { name = "spandrel" },
     { name = "torch" },
     { name = "torchvision" },
-    { name = "tqdm" },
     { name = "transformers" },
     { name = "uvicorn" },
 ]
@@ -92,7 +91,6 @@ requires-dist = [
     { name = "spandrel", specifier = ">=0.4" },
     { name = "torch", specifier = ">=2.4" },
     { name = "torchvision", specifier = ">=0.19" },
-    { name = "tqdm", specifier = ">=4.66" },
     { name = "transformers", specifier = ">=5.0" },
     { name = "uvicorn", specifier = ">=0.32" },
 ]

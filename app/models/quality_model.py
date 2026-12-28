@@ -119,7 +119,6 @@ class ImageQualityScorer:
         else:
             self.devices = [torch.device("cpu")]
 
-        self.device = self.devices[0]
         if LOCAL_ONLY and not are_pyiqa_weights_cached():
             raise FileNotFoundError(
                 "pyiqa MUSIQ weights are missing in local cache while AIRGAP_MODE=1. "
@@ -131,9 +130,6 @@ class ImageQualityScorer:
             tech = pyiqa.create_metric(QUALITY_TECH_MODEL, device=dev)
             ava = pyiqa.create_metric(QUALITY_AVA_MODEL, device=dev)
             self._replicas.append((dev, tech, ava))
-
-        self.tech_metric = self._replicas[0][1]
-        self.ava_metric = self._replicas[0][2]
 
     @staticmethod
     def _prepare(img_rgb: Image.Image) -> tuple[np.ndarray, dict[str, Any]]:
@@ -167,22 +163,6 @@ class ImageQualityScorer:
             "std_luma": diag["std_luma"],
             "exposure_score": _compute_exposure_score(diag["mean_luma"], diag["std_luma"]),
         }
-
-    def score_image(self, img_rgb: Image.Image) -> dict[str, float]:
-        """Score an EXIF-transposed RGB PIL image without ever passing raw paths to pyiqa."""
-        arr, diag = self._prepare(img_rgb)
-        return self._gpu_score(0, arr, diag)
-
-    def score_path(self, path: Path, replica_idx: int = 0) -> dict[str, Any]:
-        """Load an image path (supporting HEIC/EXIF) and compute all quality scores."""
-        prepared = self._prepare_path(path)
-        if prepared is None:
-            raise ValueError(f"Cannot decode image: {path}")
-        arr, diag, w, h = prepared
-        scores = self._gpu_score(replica_idx, arr, diag)
-        scores["width"] = w
-        scores["height"] = h
-        return scores
 
     def score_paths(
         self,

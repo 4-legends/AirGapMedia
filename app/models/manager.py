@@ -61,7 +61,7 @@ def is_deblur_cached() -> bool:
 
 
 class ModelManager:
-    """Thread-safe lazy loader and multi-GPU memory manager for the 4 task-specific local models."""
+    """Thread-safe lazy loader and multi-GPU memory manager for the 6 task-specific local models."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()

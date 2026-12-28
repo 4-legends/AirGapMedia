@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import QUARANTINE_DIR_NAME
-from app.media import is_path_within
+from app.media import is_path_within, unique_path
 
 MANIFEST_NAME = "manifest.json"
 
@@ -30,9 +30,11 @@ def _load_manifest(root_dir: Path) -> list[dict[str, Any]]:
         return []
     try:
         data = json.loads(mpath.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except (json.JSONDecodeError, OSError):
-        return []
+    except (json.JSONDecodeError, OSError) as exc:
+        raise RuntimeError(f"Corrupt or unreadable quarantine manifest ({mpath}): {exc}") from exc
+    if not isinstance(data, list):
+        raise RuntimeError(f"Invalid quarantine manifest format ({mpath}): expected JSON list")
+    return data
 
 
 def _save_manifest(root_dir: Path, entries: list[dict[str, Any]]) -> None:
@@ -42,20 +44,6 @@ def _save_manifest(root_dir: Path, entries: list[dict[str, Any]]) -> None:
     tmp_path = qdir / f"{MANIFEST_NAME}.{uuid.uuid4().hex[:8]}.tmp"
     tmp_path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
     os.replace(tmp_path, mpath)
-
-
-def _unique_dest(dest: Path) -> Path:
-    if not dest.exists():
-        return dest
-    stem = dest.stem
-    suffix = dest.suffix
-    parent = dest.parent
-    idx = 1
-    while True:
-        candidate = parent / f"{stem}_{idx}{suffix}"
-        if not candidate.exists():
-            return candidate
-        idx += 1
 
 
 def _resolve_meta(
@@ -107,8 +95,12 @@ def move_to_quarantine(
 
     for idx, fp_in in enumerate(file_paths):
         raw_str = str(fp_in)
+        raw_path = Path(fp_in)
+        if raw_path.is_symlink():
+            errors.append({"path": raw_str, "error": "Refusing to quarantine symlink"})
+            continue
         try:
-            fp = Path(fp_in).resolve()
+            fp = raw_path.resolve()
         except OSError as exc:
             errors.append({"path": raw_str, "error": str(exc)})
             continue
@@ -121,7 +113,7 @@ def move_to_quarantine(
             continue
 
         rel = fp.relative_to(root)
-        dest = _unique_dest(batch_dir / rel)
+        dest = unique_path(batch_dir / rel)
         dest.parent.mkdir(parents=True, exist_ok=True)
         size_bytes = fp.stat().st_size
 
@@ -227,12 +219,12 @@ def restore_from_quarantine(
 
     for item in entries:
         should_restore = False
-        if restore_all:
-            should_restore = True
+        if wanted is not None:
+            should_restore = item.get("id") in wanted
         elif category and category != "all":
             should_restore = item.get("category") == category
-        elif wanted is not None:
-            should_restore = item.get("id") in wanted
+        elif restore_all:
+            should_restore = True
 
         if not should_restore:
             kept_entries.append(item)
@@ -250,7 +242,7 @@ def restore_from_quarantine(
 
         dest = orig
         if dest.exists():
-            dest = _unique_dest(orig.with_name(f"{orig.stem}_restored{orig.suffix}"))
+            dest = unique_path(orig.with_name(f"{orig.stem}_restored{orig.suffix}"))
         dest.parent.mkdir(parents=True, exist_ok=True)
         try:
             shutil.move(str(qpath), str(dest))
@@ -274,8 +266,9 @@ def purge_quarantine(
     root_dir: Path | str,
     entry_ids: list[str] | None = None,
     category: str | None = None,
+    purge_all: bool = False,
 ) -> dict[str, Any]:
-    """Permanently delete specified, category-matched, or all quarantined files."""
+    """Permanently delete specified, category-matched, or explicitly all quarantined files."""
     root = Path(root_dir).resolve()
     qdir = _quarantine_dir(root)
     entries = _load_manifest(root)
@@ -287,11 +280,12 @@ def purge_quarantine(
     errors: list[dict[str, str]] = []
 
     for item in entries:
+        should_purge = False
         if wanted is not None:
             should_purge = item.get("id") in wanted
         elif category and category != "all":
             should_purge = item.get("category") == category
-        else:
+        elif purge_all:
             should_purge = True
 
         if not should_purge:

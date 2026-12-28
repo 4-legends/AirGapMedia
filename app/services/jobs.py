@@ -20,11 +20,23 @@ class JobCancelledError(RuntimeError):
 class JobStore:
     """In-memory thread-safe store enforcing single-job exclusivity and graceful cancellation."""
 
+    MAX_JOBS = 50
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._active_job_id: str | None = None
+
+    def _evict_old_locked(self) -> None:
+        if len(self._jobs) <= self.MAX_JOBS:
+            return
+        for jid in list(self._jobs.keys()):
+            if len(self._jobs) <= self.MAX_JOBS:
+                break
+            if jid != self._active_job_id and self._jobs[jid]["status"] not in {"queued", "running"}:
+                self._jobs.pop(jid, None)
+                self._cancel_events.pop(jid, None)
 
     def get_active(self) -> dict[str, Any] | None:
         with self._lock:
@@ -39,10 +51,11 @@ class JobStore:
                 "kind": job["kind"],
                 "status": job["status"],
                 "stage": job["stage"],
+                "cancellable": bool(job.get("cancellable", True)),
                 "cancel_requested": bool(job.get("cancel_requested", False)),
             }
 
-    def create(self, kind: str) -> dict[str, Any]:
+    def create(self, kind: str, cancellable: bool = True) -> dict[str, Any]:
         job_id = uuid.uuid4().hex[:12]
         record = {
             "job_id": job_id,
@@ -51,6 +64,7 @@ class JobStore:
             "stage": "Queued",
             "current": 0,
             "total": 0,
+            "cancellable": cancellable,
             "cancel_requested": False,
             "result": None,
             "error": None,
@@ -66,6 +80,7 @@ class JobStore:
             self._jobs[job_id] = record
             self._cancel_events[job_id] = threading.Event()
             self._active_job_id = job_id
+            self._evict_old_locked()
         return dict(record)
 
     def update(self, job_id: str, **fields: Any) -> None:
@@ -101,7 +116,7 @@ class JobStore:
     @contextmanager
     def exclusive_task(self, kind: str) -> Iterator[str]:
         """Acquire the global single-job lock for synchronous heavy operations (e.g. single upscale)."""
-        job = self.create(kind)
+        job = self.create(kind, cancellable=False)
         job_id = job["job_id"]
         self.update(job_id, status="running", stage=f"Running {kind}")
         try:

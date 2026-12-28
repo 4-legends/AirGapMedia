@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 from collections import Counter, defaultdict
@@ -17,7 +16,7 @@ from app.config import (
     JUNK_EXTENSIONS,
     JUNK_FILE_NAMES,
 )
-from app.media import is_image_file, iter_files, probe_image
+from app.media import hash_file, is_image_file, iter_files, probe_image
 from app.models.manager import ModelManager, get_model_manager
 from app.services.jobs import JobCancelledError
 
@@ -28,28 +27,25 @@ _ACTION_ORDER = {"discard": 0, "review": 1, "keep": 2}
 _CPU_WORKERS = max(2, os.cpu_count() or 4)
 
 
-def _hash_file(path: Path, partial: bool = False) -> str:
-    h = hashlib.sha256()
-    size = path.stat().st_size
-    with path.open("rb") as f:
-        if partial and size > 131072:
-            h.update(f.read(65536))
-            f.seek(size - 65536)
-            h.update(f.read(65536))
-        else:
-            while chunk := f.read(1024 * 1024):
-                h.update(chunk)
-    return h.hexdigest()
+def _safe_hash(path: Path, partial: bool = False) -> str | None:
+    try:
+        return hash_file(path, partial=partial)
+    except OSError:
+        return None
 
 
 def _keeper_sort_key(path: Path, root: Path) -> tuple[int, int, int, float, str]:
     rel = path.relative_to(root).as_posix()
     has_copy_marker = 1 if _COPY_NAME_RE.search(path.stem) else 0
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        mtime = 0.0
     return (
         has_copy_marker,
         len(path.relative_to(root).parts),
         len(rel),
-        path.stat().st_mtime,
+        mtime,
         rel,
     )
 
@@ -108,7 +104,10 @@ def scan_backup(
     total_bytes = 0
 
     for fpath in all_files:
-        size_bytes = fpath.stat().st_size
+        try:
+            size_bytes = fpath.stat().st_size
+        except OSError:
+            continue
         sizes_by_path[fpath] = size_bytes
         total_bytes += size_bytes
 
@@ -145,18 +144,24 @@ def scan_backup(
     multi = [p for g in by_size.values() if len(g) > 1 for p in g]
 
     with ThreadPoolExecutor(max_workers=_CPU_WORKERS) as pool:
-        partial_hashes = dict(zip(multi, pool.map(lambda p: _hash_file(p, partial=True), multi)))
+        partial_hashes = dict(zip(multi, pool.map(lambda p: _safe_hash(p, partial=True), multi)))
         by_partial: dict[tuple[int, str], list[Path]] = defaultdict(list)
         for p in multi:
-            by_partial[(sizes_by_path[p], partial_hashes[p])].append(p)
+            ph = partial_hashes[p]
+            if ph is None:
+                continue
+            by_partial[(sizes_by_path[p], ph)].append(p)
 
         need_full = [p for g in by_partial.values() if len(g) > 1 for p in g]
         keepers.extend(g[0] for g in by_partial.values() if len(g) == 1)
-        full_hashes = dict(zip(need_full, pool.map(lambda p: _hash_file(p, partial=False), need_full)))
+        full_hashes = dict(zip(need_full, pool.map(lambda p: _safe_hash(p, partial=False), need_full)))
 
     by_full: dict[tuple[int, str], list[Path]] = defaultdict(list)
     for p in need_full:
-        by_full[(sizes_by_path[p], full_hashes[p])].append(p)
+        fh = full_hashes[p]
+        if fh is None:
+            continue
+        by_full[(sizes_by_path[p], fh)].append(p)
 
     for dup_group in by_full.values():
         ordered = sorted(dup_group, key=lambda p: _keeper_sort_key(p, root))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import shutil
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -57,7 +58,6 @@ def tiled_upscale_tensor(
         raise ValueError(f"Expected tensor shape (1, C, H, W), got {tuple(img_tensor.shape)}")
 
     _, channels, height, width = img_tensor.shape
-    model_device = img_tensor.device
 
     # Single-pass fast path when image fits inside one tile.
     if height <= tile_size and width <= tile_size:
@@ -88,8 +88,6 @@ def tiled_upscale_tensor(
 
                 tile = img_tensor[:, :, pad_start_y:pad_end_y, pad_start_x:pad_end_x]
                 tile = tile.half() if use_half else tile.float()
-                if tile.device != model_device:
-                    tile = tile.to(model_device)
 
                 upscaled_tile = model(tile).float().clamp(0.0, 1.0).cpu()
 
@@ -135,7 +133,8 @@ class Upscaler4K:
             self.weights_dir.mkdir(parents=True, exist_ok=True)
             if variant == "fast":
                 tmp_path = self.weights_path.with_suffix(".tmp")
-                urllib.request.urlretrieve(VIDEO_FAST_MODEL_URL, tmp_path)
+                with urllib.request.urlopen(VIDEO_FAST_MODEL_URL, timeout=60) as resp, tmp_path.open("wb") as dst:
+                    shutil.copyfileobj(resp, dst)
                 tmp_path.replace(self.weights_path)
             elif variant == "deblur":
                 hf_hub_download(
