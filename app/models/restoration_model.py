@@ -164,21 +164,26 @@ class DiffusionRescue:
     def __init__(self, device: torch.device | None = None) -> None:
         from diffusers import StableDiffusionUpscalePipeline
 
+        from app.models.manager import get_device_vram_gb
+
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
         dtype = torch.float16 if self.device.type == "cuda" else torch.float32
-        load_kwargs: dict[str, Any] = {
-            "torch_dtype": dtype,
-            "local_files_only": LOCAL_ONLY,
-        }
-        if self.device.type == "cuda":
-            load_kwargs["variant"] = "fp16"
-        self.pipe = StableDiffusionUpscalePipeline.from_pretrained(
+        # Always load the prefetched fp16 variant (PyTorch upcasts cleanly on CPU) so AIRGAP_MODE=1 never breaks on CPU.
+        pipe = StableDiffusionUpscalePipeline.from_pretrained(
             DIFFUSION_RESCUE_MODEL_ID,
-            **load_kwargs,
-        ).to(self.device)
-        self.pipe.set_progress_bar_config(disable=True)
+            variant="fp16",
+            torch_dtype=dtype,
+            local_files_only=LOCAL_ONLY,
+        )
+        pipe.set_progress_bar_config(disable=True)
+        pipe.enable_vae_tiling()
         if self.device.type == "cuda":
-            self.pipe.enable_attention_slicing()
+            pipe.enable_attention_slicing()
+            if 0.0 < get_device_vram_gb(self.device) < 12.0:
+                pipe.enable_model_cpu_offload(gpu_id=self.device.index or 0)
+            else:
+                pipe = pipe.to(self.device)
+        self.pipe = pipe
 
     def rescue_image(self, img_rgb: Image.Image, target_size: tuple[int, int]) -> Image.Image:
         """Reconstruct sharp focus on a heavily out-of-focus photo and resize to target_size."""

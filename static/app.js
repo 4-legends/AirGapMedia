@@ -168,6 +168,19 @@ async function refreshStatus() {
     if (profEl && st.resource_profile && profEl.value !== st.resource_profile) {
       profEl.value = st.resource_profile;
     }
+    if (profEl) {
+      const bgOpt = profEl.querySelector('option[value="background"]');
+      if (bgOpt) {
+        bgOpt.textContent = gpuCount >= 2 ? "Background (1 GPU free)" : "Background (low CPU)";
+      }
+    }
+    if (!refreshStatus._codecSynced && st.default_video_codec) {
+      refreshStatus._codecSynced = true;
+      const codecEl = $("up-video-codec");
+      if (codecEl && st.available_video_codecs && !st.available_video_codecs.includes(codecEl.value)) {
+        codecEl.value = st.default_video_codec;
+      }
+    }
     const globalStop = $("global-stop-btn");
     if (st.active_job && st.active_job.cancellable !== false) {
       globalStop.classList.remove("hidden");
@@ -1122,7 +1135,7 @@ function renderBatchUpscale() {
     const tr = document.createElement("tr");
     const rowIsVideo = r.media_type ? r.media_type === "video" : isVideo;
     const previewSrc = r.output_path || r.input_path;
-    const name = r.input_path.split("/").pop();
+    const name = r.input_path.split(/[\\/]/).pop();
     const previewCell = rowIsVideo
       ? `<div class="file-badge">${esc((name.split(".").pop() || "VID").slice(0, 5).toUpperCase())}</div>`
       : `<img class="thumb" src="${imageUrl(previewSrc, 1)}" loading="lazy" alt="" />`;

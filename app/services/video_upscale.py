@@ -13,10 +13,12 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import torch
 
 from app.config import OUTPUTS_DIR, UPSCALED_DIR_NAME, VIDEO_EXTENSIONS
 from app.media import iter_files, unique_path
@@ -46,8 +48,34 @@ def _ensure_ffmpeg() -> tuple[str, str]:
     ffmpeg = shutil.which("ffmpeg")
     ffprobe = shutil.which("ffprobe")
     if not ffmpeg or not ffprobe:
-        raise RuntimeError("ffmpeg and ffprobe must be installed on PATH (`sudo apt install ffmpeg`).")
+        raise RuntimeError(
+            "ffmpeg and ffprobe must be installed on PATH "
+            "(Ubuntu: `sudo apt install ffmpeg`, macOS: `brew install ffmpeg`, Windows: `winget install Gyan.FFmpeg`)."
+        )
     return ffmpeg, ffprobe
+
+
+@lru_cache(maxsize=1)
+def detect_video_codecs() -> dict[str, Any]:
+    """Probe available video encoders once so non-NVIDIA / CPU PCs fall back cleanly to libx264."""
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        return {"ffmpeg_available": False, "available": ["libx264"], "default": "libx264"}
+    has_cuda = torch.cuda.is_available()
+    encoders_out = ""
+    try:
+        proc = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=5, check=False)
+        encoders_out = proc.stdout or ""
+    except Exception:
+        pass
+    avail: list[str] = []
+    if has_cuda and "hevc_nvenc" in encoders_out:
+        avail.append("hevc_nvenc")
+    if has_cuda and "h264_nvenc" in encoders_out:
+        avail.append("h264_nvenc")
+    avail.append("libx264")
+    return {"ffmpeg_available": True, "available": avail, "default": avail[0]}
 
 
 def probe_video(path: Path | str) -> dict[str, Any]:
@@ -192,6 +220,10 @@ def upscale_video(
         raise ValueError("mode must be '4k' or '4x'")
     if codec not in {"hevc_nvenc", "h264_nvenc", "libx264"}:
         raise ValueError("codec must be 'hevc_nvenc', 'h264_nvenc', or 'libx264'")
+    # Silently fall back to a working encoder if NVENC is requested on a non-NVIDIA / CPU PC.
+    caps = detect_video_codecs()
+    if codec not in caps["available"]:
+        codec = caps["default"]
 
     ffmpeg, _ = _ensure_ffmpeg()
     src = Path(input_path).resolve()

@@ -12,10 +12,10 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from app.main import app
-from app.models.manager import ModelManager, get_model_manager
+from app.models.manager import ModelManager, get_model_manager, get_vision_batch_size
 from app.models.upscaler_model import Upscaler4K
 from app.services.upscale import upscale_media_folder
-from app.services.video_upscale import _codec_args, _nice_prefix
+from app.services.video_upscale import _codec_args, _nice_prefix, detect_video_codecs
 
 client = TestClient(app)
 
@@ -180,5 +180,24 @@ def test_resource_profile_api_roundtrip() -> None:
         st = client.get("/api/status").json()
         assert st["resource_profile"] == "max_speed"
         assert st["cpu_workers"] == ok.json()["cpu_workers"]
+        assert st["default_video_codec"] in {"hevc_nvenc", "h264_nvenc", "libx264"}
     finally:
         get_model_manager().set_resource_profile(orig)
+
+
+def test_vram_batch_sizing_and_codec_detection(monkeypatch) -> None:
+    class _CpuMgr:
+        devices = [torch.device("cpu")]
+
+        def get_active_devices(self):
+            return self.devices
+
+    assert get_vision_batch_size(_CpuMgr()) == 8
+
+    # Simulate no-CUDA machine: detect_video_codecs must fall back to libx264.
+    detect_video_codecs.cache_clear()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    caps = detect_video_codecs()
+    assert caps["default"] == "libx264"
+    assert caps["available"] == ["libx264"]
+    detect_video_codecs.cache_clear()

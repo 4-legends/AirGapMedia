@@ -14,7 +14,7 @@ import numpy as np
 
 from app.media import hash_file, is_image_file, iter_files, probe_image
 from app.models.dedup_model import cluster_embeddings
-from app.models.manager import ModelManager, get_model_manager, resolve_resource_budget
+from app.models.manager import ModelManager, get_model_manager, get_vision_batch_size, resolve_resource_budget
 from app.models.quality_model import rank_duplicate_group
 from app.services.jobs import JobCancelledError
 
@@ -257,7 +257,7 @@ def scan_duplicates(
 
     valid_paths, embeddings = embedder.embed_paths(
         readable_paths,
-        batch_size=64,
+        batch_size=get_vision_batch_size(mgr),
         progress_cb=lambda done, tot: _report("Extracting DINOv2 embeddings (all GPUs)", done, tot),
     )
 

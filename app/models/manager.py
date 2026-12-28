@@ -78,6 +78,36 @@ def is_diffusion_rescue_cached() -> bool:
 VALID_RESOURCE_PROFILES: frozenset[str] = frozenset({"balanced", "max_speed", "background"})
 
 
+def get_device_vram_gb(device: torch.device | None) -> float:
+    """Return total VRAM in GiB for a CUDA device, or 0.0 for CPU/unknown."""
+    if device is None or device.type != "cuda" or not torch.cuda.is_available():
+        return 0.0
+    try:
+        idx = device.index if device.index is not None else 0
+        return float(torch.cuda.get_device_properties(idx).total_memory) / (1024**3)
+    except Exception:
+        return 0.0
+
+
+def get_vision_batch_size(manager: Any | None = None) -> int:
+    """Pick a safe SigLIP2/DINOv2 batch size based on the smallest active GPU's VRAM."""
+    if manager is not None and hasattr(manager, "get_active_devices"):
+        devs = manager.get_active_devices()
+    elif manager is None:
+        devs = get_model_manager().get_active_devices()
+    else:
+        devs = list(getattr(manager, "devices", [torch.device("cpu")]))
+    cuda_vrams = [get_device_vram_gb(d) for d in devs if getattr(d, "type", None) == "cuda"]
+    if not cuda_vrams:
+        return 8
+    min_gb = min(cuda_vrams)
+    if min_gb >= 12.0:
+        return 64
+    if min_gb >= 6.0:
+        return 32
+    return 16
+
+
 def resolve_resource_budget(manager: Any | None = None) -> dict[str, Any]:
     """Read active CPU/GPU/ffmpeg budget from manager (with safe fallback for test stubs)."""
     if manager is not None and hasattr(manager, "get_resource_budget"):
@@ -238,6 +268,9 @@ class ModelManager:
     def get_diffusion_rescuer(self, device: torch.device | None = None) -> Any:
         dev = device or self.get_default_device()
         key = f"upscaler:diffusion:{dev}"
+        # On <12 GB GPUs, free other models first so Diffusion Rescue (~5-6 GB) does not OOM.
+        if 0.0 < get_device_vram_gb(dev) < 12.0:
+            self.unload_all(except_key=key)
         with self._lock:
             if key not in self._models:
                 from app.models.restoration_model import DiffusionRescue
@@ -325,13 +358,19 @@ class ModelManager:
                 "loaded": any(k.startswith("upscaler:diffusion:") for k in loaded_keys),
             },
         }
+        from app.services.video_upscale import detect_video_codecs
+
         budget = self.get_resource_budget()
+        video_caps = detect_video_codecs()
         return {
             "airgap_mode": LOCAL_ONLY,
             "telemetry_disabled": True,
             "cpu_workers": budget["cpu_workers"],
             "resource_profile": budget["profile"],
             "resource_budget": budget,
+            "ffmpeg_available": video_caps["ffmpeg_available"],
+            "default_video_codec": video_caps["default"],
+            "available_video_codecs": video_caps["available"],
             "gpu": gpu_info,
             "active_job": get_job_store().get_active(),
             "models": models_status,

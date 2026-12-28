@@ -17,7 +17,7 @@ from app.config import (
     JUNK_FILE_NAMES,
 )
 from app.media import hash_file, is_image_file, iter_files, probe_image
-from app.models.manager import ModelManager, get_model_manager, resolve_resource_budget
+from app.models.manager import ModelManager, get_model_manager, get_vision_batch_size, resolve_resource_budget
 from app.services.jobs import JobCancelledError
 
 _COPY_NAME_RE = re.compile(r"(?:\(\d+\)|copy|duplicate|_\d+)$", re.IGNORECASE)
@@ -195,7 +195,7 @@ def scan_backup(
         _report("Running SigLIP2 AI vision triage", 0, len(valid_images))
         vision_results = classifier.classify_paths(
             valid_images,
-            batch_size=64,
+            batch_size=get_vision_batch_size(mgr),
             progress_cb=lambda done, tot: _report("Running SigLIP2 AI vision triage", done, tot),
         )
         for p in valid_images:

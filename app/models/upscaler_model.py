@@ -25,6 +25,7 @@ from app.config import (
     VIDEO_FAST_MODEL_FILENAME,
     VIDEO_FAST_MODEL_URL,
 )
+from app.models.manager import get_device_vram_gb
 from app.models.restoration_model import classify_blur_level
 from app.models.triage_model import compute_image_diagnostics
 
@@ -157,6 +158,7 @@ class Upscaler4K:
         self.scale = descriptor.scale
         self.model = descriptor.model.eval()
         self.use_half = self.device.type == "cuda"
+        self.vram_gb = get_device_vram_gb(self.device)
         if self.use_half:
             torch.backends.cudnn.benchmark = True
             self.model = self.model.half()
@@ -182,12 +184,23 @@ class Upscaler4K:
         h, w = frames_rgb[0].shape[:2]
         max_side = max(h, w)
         is_fast = getattr(self, "variant", "quality") == "fast"
+        vram_gb = getattr(self, "vram_gb", 0.0)
 
-        # Full-frame batched GPU path: compact fast model handles up to 1080p without tiling;
-        # heavier RRDBNet quality model handles up to 720p without tiling on 24GB GPUs.
-        max_full_side = 1920 if (is_fast and self.use_half) else (720 if self.use_half else 512)
-        if max_side <= max_full_side:
+        # Tier batch/tile limits by GPU VRAM so 6-8 GB cards never OOM while >=16 GB cards run at full speed.
+        if self.use_half and vram_gb >= 16.0:
+            max_full_side = 1920 if is_fast else 720
             sub_batch = 8 if max_side <= 512 else (4 if max_side <= 1280 else 2)
+            tile_sz = 1024
+        elif self.use_half and vram_gb >= 8.0:
+            max_full_side = 720 if is_fast else 512
+            sub_batch = 4 if (is_fast and max_side <= 512) else 2
+            tile_sz = 512
+        else:
+            max_full_side = 512
+            sub_batch = 1
+            tile_sz = 512
+
+        if max_side <= max_full_side:
             results: list[np.ndarray] = []
             for start in range(0, len(frames_rgb), sub_batch):
                 chunk = frames_rgb[start : start + sub_batch]
@@ -204,8 +217,7 @@ class Upscaler4K:
                     results.append(np.ascontiguousarray(frame))
             return results
 
-        # Tiled inference for 1080p+ quality mode or >1080p frames, using larger 1024px tiles on CUDA.
-        tile_sz = 1024 if self.use_half else 512
+        # Tiled inference for larger frames to keep VRAM bounded.
         results = []
         for frame_rgb in frames_rgb:
             tensor = torch.from_numpy(np.ascontiguousarray(frame_rgb)).to(self.device, non_blocking=True)
