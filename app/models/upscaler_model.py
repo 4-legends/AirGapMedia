@@ -215,6 +215,9 @@ class Upscaler4K:
         mode: str = "4k",
         target_long_edge: int = 3840,
         output_format: str | None = None,
+        deblur_upscaler: Any | None = None,
+        blur_correction: str = "off",
+        auto_blur_threshold: float = 80.0,
     ) -> dict[str, Any]:
         """Upscale input_path and save to output_path without ever overwriting input_path."""
         in_resolved = input_path.resolve()
@@ -230,9 +233,26 @@ class Upscaler4K:
         alpha_band = img.getchannel("A") if has_alpha else None
         rgb = img.convert("RGB")
         orig_w, orig_h = rgb.size
+        sharp_before = compute_image_diagnostics(rgb)["sharpness"]
 
         arr = np.asarray(rgb, dtype=np.float32) / 255.0
         tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(self.device)
+
+        deblurred = False
+        if deblur_upscaler is not None and (
+            blur_correction == "always"
+            or (blur_correction == "auto" and sharp_before < auto_blur_threshold)
+        ):
+            deblur_tensor = tiled_upscale_tensor(
+                deblur_upscaler.model,
+                tensor,
+                scale=deblur_upscaler.scale,
+                tile_size=512,
+                tile_pad=32,
+                use_half=deblur_upscaler.use_half,
+            )
+            tensor = deblur_tensor.to(self.device)
+            deblurred = True
 
         up_tensor = tiled_upscale_tensor(
             self.model,
@@ -266,7 +286,6 @@ class Upscaler4K:
             save_kwargs = {"quality": 95, "method": 4}
         result.save(out_resolved, format=fmt, **save_kwargs)
 
-        sharp_before = compute_image_diagnostics(rgb)["sharpness"]
         sharp_after = compute_image_diagnostics(result.convert("RGB"))["sharpness"]
 
         return {
@@ -279,6 +298,7 @@ class Upscaler4K:
             "output_bytes": out_resolved.stat().st_size,
             "sharpness_before": sharp_before,
             "sharpness_after": sharp_after,
+            "deblurred": deblurred,
             "mode": mode,
             "variant": getattr(self, "variant", "quality"),
             "format": fmt,

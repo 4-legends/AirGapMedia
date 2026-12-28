@@ -38,8 +38,12 @@ def upscale_single_file(
     manager: ModelManager | None = None,
     upscaler: Any | None = None,
     variant: str = "quality",
+    blur_correction: str = "off",
+    deblur_upscaler: Any | None = None,
 ) -> dict[str, Any]:
     """Upscale or deblur one image file via spandrel without overwriting the original."""
+    if blur_correction not in {"off", "auto", "always"}:
+        raise ValueError("blur_correction must be 'off', 'auto', or 'always'")
     src = Path(input_path).resolve()
     if not src.is_file():
         raise FileNotFoundError(f"Input image not found: {src}")
@@ -51,6 +55,7 @@ def upscale_single_file(
 
     is_deblur = variant == "deblur"
     effective_mode = "1x" if is_deblur else mode
+    effective_blur = "off" if is_deblur else blur_correction
     ext = _resolve_ext(output_format)
     suffix_tag = "deblurred" if is_deblur else ("4x" if effective_mode == "4x" else "4k")
     if output_path is None:
@@ -75,16 +80,23 @@ def upscale_single_file(
 
     mgr = manager or get_model_manager()
     if upscaler is None:
-        mgr.unload_all(except_key=f"upscaler:{variant}:")
+        keep_prefix = "upscaler:" if effective_blur != "off" else f"upscaler:{variant}:"
+        mgr.unload_all(except_key=keep_prefix)
         upscaler = mgr.get_upscaler(variant=variant)
+    if effective_blur != "off" and deblur_upscaler is None:
+        deblur_upscaler = mgr.get_upscaler(device=getattr(upscaler, "device", None), variant="deblur")
 
     t0 = time.perf_counter()
+    extra_kwargs: dict[str, Any] = {}
+    if effective_blur != "off":
+        extra_kwargs = {"deblur_upscaler": deblur_upscaler, "blur_correction": effective_blur}
     res = upscaler.upscale_image(
         src,
         dest,
         mode=effective_mode,
         target_long_edge=3840,
         output_format=output_format,
+        **extra_kwargs,
     )
     res["skipped"] = False
     res["elapsed_sec"] = round(time.perf_counter() - t0, 2)
@@ -99,6 +111,7 @@ def upscale_uploaded_bytes(
     enhance_existing_4k: bool = True,
     manager: ModelManager | None = None,
     variant: str = "quality",
+    blur_correction: str = "off",
 ) -> dict[str, Any]:
     """Persist uploaded image bytes under OUTPUTS_DIR/uploads and return upscale/deblur metadata."""
     safe_name = Path(filename or "upload.png").name
@@ -118,6 +131,7 @@ def upscale_uploaded_bytes(
         enhance_existing_4k=enhance_existing_4k,
         manager=manager,
         variant=variant,
+        blur_correction=blur_correction,
     )
 
 
@@ -129,13 +143,17 @@ def upscale_folder(
     progress_cb: Callable[..., None] | None = None,
     manager: ModelManager | None = None,
     variant: str = "quality",
+    blur_correction: str = "off",
 ) -> dict[str, Any]:
     """Batch upscale or deblur all images inside folder_path into _upscaled_4k/ or _deblurred/."""
+    if blur_correction not in {"off", "auto", "always"}:
+        raise ValueError("blur_correction must be 'off', 'auto', or 'always'")
     root = Path(folder_path).resolve()
     if not root.is_dir():
         raise ValueError(f"Directory does not exist: {root}")
 
     is_deblur = variant == "deblur"
+    effective_blur = "off" if is_deblur else blur_correction
     ext = _resolve_ext(output_format)
     out_root = root / (DEBLURRED_DIR_NAME if is_deblur else UPSCALED_DIR_NAME)
     out_root.mkdir(parents=True, exist_ok=True)
@@ -147,8 +165,10 @@ def upscale_folder(
         progress_cb(stage=stage_label, current=0, total=total)
 
     mgr = manager or get_model_manager()
-    mgr.unload_all(except_key=f"upscaler:{variant}:")
+    keep_prefix = "upscaler:" if effective_blur != "off" else f"upscaler:{variant}:"
+    mgr.unload_all(except_key=keep_prefix)
     upscalers = mgr.get_upscalers(variant=variant)
+    deblur_upscalers = mgr.get_upscalers(variant="deblur") if effective_blur != "off" else [None] * len(upscalers)
     cancel_event = getattr(progress_cb, "cancel_event", None)
     results: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
@@ -167,7 +187,7 @@ def upscale_folder(
             cand = cand.with_name(f"{cand.stem}_{'deblurred' if is_deblur else '4k'}{cand.suffix}")
         work_pairs.append((src, unique_path(cand, reserved)))
 
-    def _worker(upscaler: Any, shard: list[tuple[Path, Path]]) -> None:
+    def _worker(upscaler: Any, deblur_up: Any | None, shard: list[tuple[Path, Path]]) -> None:
         nonlocal done
         for src, dest in shard:
             if cancel_event is not None and cancel_event.is_set():
@@ -184,6 +204,8 @@ def upscale_folder(
                     manager=mgr,
                     upscaler=upscaler,
                     variant=variant,
+                    blur_correction=effective_blur,
+                    deblur_upscaler=deblur_up,
                 )
             except Exception as exc:
                 err = {"path": str(src), "error": str(exc)}
@@ -200,19 +222,25 @@ def upscale_folder(
     # One worker thread per GPU, each with its own RealESRGAN replica.
     shards = [work_pairs[i :: len(upscalers)] for i in range(len(upscalers))]
     with ThreadPoolExecutor(max_workers=len(upscalers)) as pool:
-        futs = [pool.submit(_worker, up, shard) for up, shard in zip(upscalers, shards) if shard]
+        futs = [
+            pool.submit(_worker, up, deb, shard)
+            for up, deb, shard in zip(upscalers, deblur_upscalers, shards)
+            if shard
+        ]
         for f in futs:
             f.result()
 
     results.sort(key=lambda r: r["input_path"])
     skipped_count = sum(1 for r in results if r.get("skipped"))
     upscaled_count = len(results) - skipped_count
+    deblurred_count = sum(1 for r in results if r.get("deblurred"))
 
     return {
         "folder_path": str(root),
         "output_dir": str(out_root),
         "total_images": total,
         "upscaled_count": upscaled_count,
+        "deblurred_count": deblurred_count,
         "skipped_count": skipped_count,
         "error_count": len(errors),
         "cancelled": bool(cancel_event is not None and cancel_event.is_set()),

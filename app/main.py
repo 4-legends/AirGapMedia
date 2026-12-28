@@ -108,6 +108,7 @@ class UpscalePathRequest(BaseModel):
     output_format: str = Field(default="png", pattern="^(png|jpg|jpeg|webp)$")
     enhance_existing_4k: bool = False
     variant: str = Field(default="quality", pattern="^(quality|deblur)$")
+    blur_correction: str = Field(default="off", pattern="^(off|auto|always)$")
 
 
 class UpscaleVideoRequest(BaseModel):
@@ -209,11 +210,14 @@ async def api_upscale_upload(
     output_format: str = Form("png"),
     enhance_existing_4k: bool = Form(True),
     variant: str = Form("quality"),
+    blur_correction: str = Form("off"),
 ) -> dict[str, Any]:
     if mode not in {"4k", "4x", "1x"}:
         raise HTTPException(status_code=400, detail="mode must be '4k', '4x', or '1x'")
     if variant not in {"quality", "deblur"}:
         raise HTTPException(status_code=400, detail="variant must be 'quality' or 'deblur'")
+    if blur_correction not in {"off", "auto", "always"}:
+        raise HTTPException(status_code=400, detail="blur_correction must be 'off', 'auto', or 'always'")
     if output_format.lower() not in {"png", "jpg", "jpeg", "webp"}:
         raise HTTPException(status_code=400, detail="output_format must be png, jpg, jpeg, or webp")
     saved_input = await _save_upload_streamed(file, "upload.png")
@@ -233,6 +237,7 @@ async def api_upscale_upload(
             None,
             None,
             variant,
+            blur_correction,
         )
         return {"mode": "single", "result": result}
     except ValueError as exc:
@@ -254,6 +259,7 @@ async def api_upscale_path(req: UpscalePathRequest) -> dict[str, Any]:
                 enhance_existing_4k=req.enhance_existing_4k,
                 progress_cb=cb,
                 variant=req.variant,
+                blur_correction=req.blur_correction,
             ),
         )
         return {"mode": "batch", **job}
@@ -274,6 +280,7 @@ async def api_upscale_path(req: UpscalePathRequest) -> dict[str, Any]:
                 None,
                 None,
                 req.variant,
+                req.blur_correction,
             )
             return {"mode": "single", "result": res}
         except ValueError as exc:

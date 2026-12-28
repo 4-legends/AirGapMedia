@@ -145,3 +145,52 @@ def test_4x_mode_does_not_skip_existing_4k_image(tmp_path: Path, monkeypatch) ->
     r4x = upscale_single_file(src, mode="4x", enhance_existing_4k=False, upscaler=_FakeUpscaler(), manager=_StubFolderManager(_FakeUpscaler()))
     assert r4x["skipped"] is False
     assert r4x["mode"] == "4x"
+
+
+def test_blur_correction_off_auto_and_always(tmp_path: Path) -> None:
+    blurry = tmp_path / "blurry.png"
+    sharp = tmp_path / "sharp.png"
+    # Solid image has sharpness 0.0 (blurry); checkerboard has high sharpness.
+    Image.new("RGB", (32, 32), (100, 100, 100)).save(blurry, format="PNG")
+    checker = np.indices((32, 32)).sum(axis=0) % 2 * 255
+    Image.fromarray(np.stack([checker, checker, checker], axis=-1).astype(np.uint8), mode="RGB").save(sharp, format="PNG")
+
+    calls = {"deblur": 0}
+
+    class _CountingDeblur(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            calls["deblur"] += 1
+            return x
+
+    up = object.__new__(Upscaler4K)
+    up.device = torch.device("cpu")
+    up.scale = 2
+    up.variant = "quality"
+    up.model = _Dummy2xUpscaler().eval()
+    up.use_half = False
+
+    deb = object.__new__(Upscaler4K)
+    deb.device = torch.device("cpu")
+    deb.scale = 1
+    deb.variant = "deblur"
+    deb.model = _CountingDeblur().eval()
+    deb.use_half = False
+
+    # Off: never runs deblur
+    r_off = up.upscale_image(blurry, tmp_path / "o1.png", mode="4x", deblur_upscaler=deb, blur_correction="off")
+    assert r_off["deblurred"] is False
+    assert calls["deblur"] == 0
+
+    # Auto: runs deblur on blurry, skips on sharp
+    r_auto_blur = up.upscale_image(blurry, tmp_path / "o2.png", mode="4x", deblur_upscaler=deb, blur_correction="auto")
+    assert r_auto_blur["deblurred"] is True
+    assert calls["deblur"] == 1
+
+    r_auto_sharp = up.upscale_image(sharp, tmp_path / "o3.png", mode="4x", deblur_upscaler=deb, blur_correction="auto")
+    assert r_auto_sharp["deblurred"] is False
+    assert calls["deblur"] == 1
+
+    # Always: runs deblur even on sharp
+    r_always = up.upscale_image(sharp, tmp_path / "o4.png", mode="4x", deblur_upscaler=deb, blur_correction="always")
+    assert r_always["deblurred"] is True
+    assert calls["deblur"] == 2
