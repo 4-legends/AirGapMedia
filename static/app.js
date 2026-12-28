@@ -26,6 +26,18 @@ const state = {
   quarantinePage: 1,
   quarantineSelected: new Set(),
   quarantineAllMode: false,
+  albumRoot: null,
+  albumTotal: 0,
+  albumTotalMedia: 0,
+  albumUnlocatedCount: 0,
+  albumPage: 1,
+  albumPageItems: [],
+  albumKnownIds: [],
+  albumExcludedIds: new Set(),
+  albumRenames: new Map(),
+  albumExcludedFiles: new Map(),
+  albumInspectId: null,
+  albumInspectPage: 1,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -183,6 +195,7 @@ function rememberRootDir(val) {
   if (!$("triage-root").value) $("triage-root").value = clean;
   if (!$("dup-root").value) $("dup-root").value = clean;
   if (!$("q-root-input").value) $("q-root-input").value = clean;
+  if ($("alb-root") && !$("alb-root").value) $("alb-root").value = clean;
 }
 
 try {
@@ -193,6 +206,7 @@ try {
 $("triage-root").addEventListener("change", (e) => rememberRootDir(e.target.value));
 $("dup-root").addEventListener("change", (e) => rememberRootDir(e.target.value));
 $("q-root-input").addEventListener("change", (e) => rememberRootDir(e.target.value));
+$("alb-root").addEventListener("change", (e) => rememberRootDir(e.target.value));
 
 // --- TAB 1: BACKUP TRIAGE ---
 $("triage-scan-btn").addEventListener("click", async () => {
@@ -1273,7 +1287,315 @@ window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     $("lightbox-modal").classList.add("hidden");
     $("quarantine-modal").classList.add("hidden");
+    $("album-inspect-modal").classList.add("hidden");
   }
 });
+
+// --- TAB 4: PLEX ALBUMS ---
+const ALBUMS_PAGE_SIZE = 24;
+
+$("alb-gap").addEventListener("input", (e) => {
+  $("alb-gap-val").textContent = `${e.target.value}h`;
+});
+$("alb-dist").addEventListener("input", (e) => {
+  $("alb-dist-val").textContent = `${e.target.value} km`;
+});
+
+function resetAlbumOverrides() {
+  state.albumExcludedIds.clear();
+  state.albumRenames.clear();
+  state.albumExcludedFiles.clear();
+}
+
+function hasAlbumOverrides() {
+  return state.albumExcludedIds.size > 0 || state.albumRenames.size > 0 || state.albumExcludedFiles.size > 0;
+}
+
+async function fetchAllAlbumIds(rootDir, totalAlbums) {
+  const ids = [];
+  const pages = Math.max(1, Math.ceil(totalAlbums / 100));
+  for (let p = 1; p <= pages; p++) {
+    const data = await apiJson(`/api/albums/page?root_dir=${encodeURIComponent(rootDir)}&page=${p}&page_size=100`);
+    for (const a of data.items || []) ids.push(a.album_id);
+  }
+  return ids;
+}
+
+async function loadAlbumsPage(page = 1) {
+  if (!state.albumRoot) return;
+  state.albumPage = page;
+  const data = await apiJson(
+    `/api/albums/page?root_dir=${encodeURIComponent(state.albumRoot)}&page=${page}&page_size=${ALBUMS_PAGE_SIZE}`
+  );
+  state.albumPageItems = data.items || [];
+  state.albumTotal = data.total || 0;
+  renderAlbumsGrid();
+}
+
+function renderAlbumsGrid() {
+  $("alb-results").classList.remove("hidden");
+  const includedCount = Math.max(0, state.albumTotal - state.albumExcludedIds.size);
+  $("alb-summary").innerHTML = `
+    <span><strong>${state.albumTotalMedia}</strong> files</span>
+    <span><strong>${state.albumTotal}</strong> albums (${state.albumUnlocatedCount} unlocated files)</span>
+    <span>Selected for export: <strong>${includedCount}</strong> / ${state.albumTotal}</span>
+  `;
+
+  const grid = $("alb-grid");
+  grid.innerHTML = "";
+  const frag = document.createDocumentFragment();
+  for (const alb of state.albumPageItems) {
+    const excluded = state.albumExcludedIds.has(alb.album_id);
+    const customName = state.albumRenames.get(alb.album_id) ?? alb.folder_name;
+    const exclFilesCount = (state.albumExcludedFiles.get(alb.album_id) || new Set()).size;
+
+    const card = document.createElement("div");
+    card.className = `album-card ${excluded ? "is-excluded" : ""}`;
+
+    let collageHtml = "";
+    if (alb.preview_paths && alb.preview_paths.length > 0) {
+      const singleCls = alb.preview_paths.length === 1 ? "album-collage-single" : "";
+      const imgs = alb.preview_paths
+        .slice(0, 4)
+        .map((p) => `<img src="${imageUrl(p, 1)}" loading="lazy" alt="" data-path="${esc(p)}" />`)
+        .join("");
+      collageHtml = `<div class="album-collage ${singleCls}">${imgs}</div>`;
+    } else {
+      collageHtml = `<div class="album-collage-video">VIDEO (${alb.video_count})</div>`;
+    }
+
+    card.innerHTML = `
+      ${collageHtml}
+      <div class="album-body">
+        <div class="row spread">
+          <label class="checkbox-field" style="margin:0">
+            <input type="checkbox" class="alb-inc-cb" ${excluded ? "" : "checked"} />
+            <strong>${esc(alb.name)}</strong>
+          </label>
+        </div>
+        <div class="muted" style="font-size:12px">
+          ${alb.photo_count} photos &middot; ${alb.video_count} videos &middot; ${formatBytes(alb.total_bytes)}
+          ${exclFilesCount ? `<span style="color:var(--warn)"> (${exclFilesCount} excluded)</span>` : ""}
+        </div>
+        <input type="text" class="album-rename-input" value="${esc(customName)}" title="Export folder name" />
+        <div class="row spread">
+          <span class="badge badge-neutral">${esc(alb.place)}</span>
+          <button type="button" class="btn btn-secondary btn-sm alb-inspect-btn">Inspect (${alb.total_count})</button>
+        </div>
+      </div>
+    `;
+
+    card.querySelectorAll(".album-collage img").forEach((img) => {
+      img.addEventListener("click", () => openLightbox(img.dataset.path, alb.name));
+    });
+    const cb = card.querySelector(".alb-inc-cb");
+    cb.addEventListener("change", () => {
+      if (cb.checked) state.albumExcludedIds.delete(alb.album_id);
+      else state.albumExcludedIds.add(alb.album_id);
+      renderAlbumsGrid();
+    });
+    const renameInput = card.querySelector(".album-rename-input");
+    renameInput.addEventListener("change", () => {
+      const val = renameInput.value.trim();
+      if (!val || val === alb.folder_name) state.albumRenames.delete(alb.album_id);
+      else state.albumRenames.set(alb.album_id, val);
+    });
+    card.querySelector(".alb-inspect-btn").addEventListener("click", () => openAlbumInspect(alb.album_id));
+    frag.appendChild(card);
+  }
+  grid.appendChild(frag);
+
+  const totalPages = Math.max(1, Math.ceil(state.albumTotal / ALBUMS_PAGE_SIZE));
+  renderPagination($("alb-pagination"), state.albumPage, totalPages, state.albumTotal, ALBUMS_PAGE_SIZE, (p) => {
+    loadAlbumsPage(p);
+    $("alb-results").scrollIntoView({ behavior: "smooth" });
+  });
+}
+
+$("alb-scan-btn").addEventListener("click", async () => {
+  const rootDir = $("alb-root").value.trim();
+  if (!rootDir) return showToast("Enter a source media folder path", true);
+  rememberRootDir(rootDir);
+
+  $("alb-scan-btn").disabled = true;
+  $("alb-recluster-btn").disabled = true;
+  try {
+    const job = await apiJson("/api/albums/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        root_dir: rootDir,
+        max_gap_hours: Number($("alb-gap").value),
+        max_distance_km: Number($("alb-dist").value),
+      }),
+    });
+    const res = await pollJob(job.job_id, (j) => updateProgressUI("alb", j));
+    $("alb-progress").classList.add("hidden");
+    if (!res) return;
+    state.albumRoot = res.root_dir;
+    state.albumTotalMedia = res.total_media;
+    state.albumTotal = res.album_count;
+    state.albumUnlocatedCount = res.unlocated_count;
+    resetAlbumOverrides();
+    state.albumKnownIds = await fetchAllAlbumIds(res.root_dir, res.album_count);
+    await loadAlbumsPage(1);
+    $("alb-recluster-btn").disabled = false;
+    if (res.warnings && res.warnings.length) showToast(res.warnings[0], true);
+  } catch (err) {
+    $("alb-progress").classList.add("hidden");
+    showToast(err.message, true);
+  } finally {
+    $("alb-scan-btn").disabled = false;
+  }
+});
+
+$("alb-recluster-btn").addEventListener("click", async () => {
+  if (!state.albumRoot) return;
+  if (hasAlbumOverrides() && !window.confirm("Re-clustering will clear your manual renames and exclusions. Continue?")) {
+    return;
+  }
+  const btn = $("alb-recluster-btn");
+  btn.disabled = true;
+  btn.textContent = "Re-clustering...";
+  try {
+    const res = await apiJson("/api/albums/recluster", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        root_dir: state.albumRoot,
+        max_gap_hours: Number($("alb-gap").value),
+        max_distance_km: Number($("alb-dist").value),
+      }),
+    });
+    state.albumTotalMedia = res.total_media;
+    state.albumTotal = res.album_count;
+    state.albumUnlocatedCount = res.unlocated_count;
+    resetAlbumOverrides();
+    state.albumKnownIds = await fetchAllAlbumIds(state.albumRoot, res.album_count);
+    await loadAlbumsPage(1);
+  } catch (err) {
+    showToast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Re-cluster";
+  }
+});
+
+$("alb-select-all-btn").addEventListener("click", () => {
+  state.albumExcludedIds.clear();
+  renderAlbumsGrid();
+});
+$("alb-exclude-all-btn").addEventListener("click", () => {
+  state.albumExcludedIds = new Set(state.albumKnownIds);
+  renderAlbumsGrid();
+});
+
+async function openAlbumInspect(albumId, page = 1) {
+  state.albumInspectId = albumId;
+  state.albumInspectPage = page;
+  $("album-inspect-modal").classList.remove("hidden");
+  $("alb-inspect-tbody").innerHTML = `<tr><td colspan="5" class="muted">Loading...</td></tr>`;
+  try {
+    const data = await apiJson(
+      `/api/albums/${encodeURIComponent(albumId)}/items?root_dir=${encodeURIComponent(state.albumRoot)}&page=${page}&page_size=${TRIAGE_PAGE_SIZE}`
+    );
+    $("alb-inspect-title").textContent = `${data.name} (${data.total} items)`;
+    const exclSet = state.albumExcludedFiles.get(albumId) || new Set();
+    const tbody = $("alb-inspect-tbody");
+    tbody.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    for (const it of data.items || []) {
+      const tr = document.createElement("tr");
+      const included = !exclSet.has(it.path);
+      const previewHtml = it.is_video
+        ? `<div class="file-badge">VIDEO</div>`
+        : `<img class="thumb" src="${imageUrl(it.path, 1)}" loading="lazy" alt="" />`;
+      tr.innerHTML = `
+        <td><input type="checkbox" class="alb-item-cb" ${included ? "checked" : ""} /></td>
+        <td>${previewHtml}</td>
+        <td>${esc(it.rel_path)}</td>
+        <td style="white-space:nowrap">${esc(it.timestamp)}</td>
+        <td style="text-align:right;white-space:nowrap">${formatBytes(it.size_bytes)}</td>
+      `;
+      const cb = tr.querySelector(".alb-item-cb");
+      cb.addEventListener("change", () => {
+        if (!state.albumExcludedFiles.has(albumId)) state.albumExcludedFiles.set(albumId, new Set());
+        const s = state.albumExcludedFiles.get(albumId);
+        if (cb.checked) s.delete(it.path);
+        else s.add(it.path);
+        if (s.size === 0) state.albumExcludedFiles.delete(albumId);
+        renderAlbumsGrid();
+      });
+      const thumb = tr.querySelector("img.thumb");
+      if (thumb) thumb.addEventListener("click", () => openLightbox(it.path, it.rel_path));
+      frag.appendChild(tr);
+    }
+    tbody.appendChild(frag);
+    const totalPages = Math.max(1, Math.ceil((data.total || 0) / TRIAGE_PAGE_SIZE));
+    renderPagination($("alb-inspect-pagination"), page, totalPages, data.total || 0, TRIAGE_PAGE_SIZE, (p) => {
+      openAlbumInspect(albumId, p);
+    });
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+$("close-alb-inspect-btn").addEventListener("click", () => $("album-inspect-modal").classList.add("hidden"));
+
+async function runAlbumExport(modeOverride = null) {
+  if (!state.albumRoot) return;
+  const targetDir = $("alb-target").value.trim();
+  if (!targetDir) return showToast("Enter a target Plex library folder path", true);
+
+  const mode = modeOverride || $("alb-mode").value;
+  const albums = [];
+  for (const id of state.albumKnownIds) {
+    if (state.albumExcludedIds.has(id)) continue;
+    albums.push({
+      album_id: id,
+      folder_name: state.albumRenames.get(id) || null,
+      excluded_paths: Array.from(state.albumExcludedFiles.get(id) || []),
+    });
+  }
+  if (!albums.length) return showToast("Select at least one album to export", true);
+
+  if (!modeOverride) {
+    if (!window.confirm(`Export ${albums.length} selected album(s) to:\n${targetDir}\n\nMode: ${mode}`)) {
+      return;
+    }
+  }
+
+  $("alb-export-btn").disabled = true;
+  try {
+    const resp = await fetch("/api/albums/export", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ root_dir: state.albumRoot, target_dir: targetDir, mode, albums }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.status === 409 && data.code === "EXDEV") {
+      if (window.confirm(`${data.detail}\n\nSwitch to Copy mode and export now?`)) {
+        $("alb-mode").value = "copy";
+        return await runAlbumExport("copy");
+      }
+      return;
+    }
+    if (!resp.ok) throw new Error(data.detail || `Export failed (${resp.status})`);
+
+    const res = await pollJob(data.job_id, (j) => updateProgressUI("alb", j));
+    $("alb-progress").classList.add("hidden");
+    if (!res) return;
+    $("alb-export-summary").textContent =
+      `Exported ${res.exported_count} files (${res.skipped_count} unchanged, ${res.pruned_count} pruned, ${res.error_count} errors) to ${res.target_dir}`;
+    showToast(`Exported ${res.album_count} albums (${res.exported_count} new links/copies)`);
+  } catch (err) {
+    $("alb-progress").classList.add("hidden");
+    showToast(err.message, true);
+  } finally {
+    $("alb-export-btn").disabled = false;
+  }
+}
+
+$("alb-export-btn").addEventListener("click", () => runAlbumExport());
 
 refreshStatus();

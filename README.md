@@ -9,6 +9,7 @@ A 100% local, privacy-preserving Web UI (`127.0.0.1:8000`) for cleaning phone ba
 | **1. Backup Triage** | `google/siglip2-base-patch16-384` + OpenCV + SHA-256 | Finds 0-byte/corrupt files, `.thumbnails`/`.trashed-*`/`.tmp` junk, `.apk` installers, exact SHA-256 duplicates, dark/blurry pocket shots, screenshots, and memes while protecting personal photos and receipts/documents. |
 | **2. Duplicate Image Picker** | `facebook/dinov2-base` + `pyiqa` (`musiq` & `musiq-ava`) | Clusters visually similar & burst shots (plus exact duplicates), scores technical quality + photographic aesthetics + sharpness + resolution + exposure, tags `#1 ★ AI Best Pick`, and lets you visually choose Keep vs. Discard. |
 | **3. 4K Upscaler & Deblur** | `RealESRGAN_x4plus`, `realesr-general-x4v3`, `NAFNet-REDS-width64`, `YuNet` + `GFPGANv1.4`, `stable-diffusion-x4-upscaler` + `ffmpeg` | Upscales images (`_upscaled_4k/`) and videos to 4K, auto-routes motion blur to Step 1 (`NAFNet`) and heavy out-of-focus blur to Step 2 (`Diffusion Rescue`), and optionally restores blurry faces (`GFPGANv1.4`). All tasks support single upload, file path, batch folder, and graceful Stop. |
+| **4. Plex Albums** | Offline EXIF/`ffprobe` + SQLite WAL cache + `reverse_geocoder` (`mode=1`) | Groups photos and videos into dated location-named event/trip albums (`YYYY-MM-DD — City, Region`), lets you rename/exclude/inspect, and exports zero-extra-space hardlinks (or copies) into Plex Photo Library folders with managed manifest pruning. |
 
 ## Phone Backup Format & Privacy Guarantees
 

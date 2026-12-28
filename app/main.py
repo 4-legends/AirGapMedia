@@ -23,6 +23,15 @@ from app.quarantine import (
     purge_quarantine,
     restore_from_quarantine,
 )
+from app.services.albums import (
+    CrossDeviceExportError,
+    export_albums,
+    get_album_items_page,
+    get_albums_page,
+    recluster_albums,
+    scan_albums,
+    validate_target_dir,
+)
 from app.services.duplicates import recluster_cached, scan_duplicates
 from app.services.jobs import JobBusyError, get_job_store
 from app.services.triage import scan_backup
@@ -139,6 +148,26 @@ class QuarantinePurgeRequest(BaseModel):
     entry_ids: list[str] | None = None
     category: str | None = None
     confirm: bool = False
+
+
+class AlbumScanRequest(BaseModel):
+    root_dir: str
+    max_gap_hours: float = Field(default=48.0, ge=1.0, le=720.0)
+    max_distance_km: float = Field(default=50.0, ge=1.0, le=1000.0)
+    max_span_days: int = Field(default=21, ge=1, le=365)
+
+
+class AlbumExportItemSpec(BaseModel):
+    album_id: str
+    folder_name: str | None = None
+    excluded_paths: list[str] = Field(default_factory=list)
+
+
+class AlbumExportRequest(BaseModel):
+    root_dir: str
+    target_dir: str
+    mode: str = Field(default="hardlink", pattern="^(hardlink|copy)$")
+    albums: list[AlbumExportItemSpec]
 
 
 @app.get("/")
@@ -472,6 +501,101 @@ async def api_quarantine_purge(req: QuarantinePurgeRequest) -> dict[str, Any]:
         req.category,
         purge_all,
     )
+
+
+@app.post("/api/albums/scan")
+async def api_albums_scan(req: AlbumScanRequest) -> dict[str, Any]:
+    root = _require_dir(req.root_dir)
+    job = get_job_store().run_in_background(
+        "albums_scan",
+        lambda cb: scan_albums(
+            root,
+            max_gap_hours=req.max_gap_hours,
+            max_distance_km=req.max_distance_km,
+            max_span_days=req.max_span_days,
+            progress_cb=cb,
+        ),
+    )
+    return job
+
+
+@app.post("/api/albums/recluster")
+async def api_albums_recluster(req: AlbumScanRequest) -> dict[str, Any]:
+    root = _require_dir(req.root_dir)
+    try:
+        return await run_in_threadpool(
+            recluster_albums,
+            root,
+            req.max_gap_hours,
+            req.max_distance_km,
+            req.max_span_days,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/albums/page")
+async def api_albums_page(
+    root_dir: str = Query(...),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(24, ge=1, le=100),
+) -> dict[str, Any]:
+    p = Path(root_dir).expanduser()
+    if not p.is_dir():
+        raise HTTPException(status_code=400, detail=f"Directory does not exist: {root_dir}")
+    try:
+        return await run_in_threadpool(get_albums_page, p.resolve(), page, page_size)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/albums/{album_id}/items")
+async def api_album_items(
+    album_id: str,
+    root_dir: str = Query(...),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(100, ge=1, le=500),
+) -> dict[str, Any]:
+    p = Path(root_dir).expanduser()
+    if not p.is_dir():
+        raise HTTPException(status_code=400, detail=f"Directory does not exist: {root_dir}")
+    try:
+        return await run_in_threadpool(get_album_items_page, p.resolve(), album_id, page, page_size)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/albums/export")
+async def api_albums_export(req: AlbumExportRequest) -> dict[str, Any]:
+    root = _require_dir(req.root_dir)
+    try:
+        target = validate_target_dir(root, Path(req.target_dir))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Preflight cross-filesystem check before spawning a background job.
+    if req.mode == "hardlink":
+        probe_dir = target
+        while not probe_dir.exists() and probe_dir != probe_dir.parent:
+            probe_dir = probe_dir.parent
+        if probe_dir.exists() and probe_dir.stat().st_dev != root.stat().st_dev:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "code": "EXDEV",
+                    "detail": (
+                        f"Source ({root}) and target ({target}) are on different filesystems. "
+                        "Hardlinks require the same filesystem. Switch Export Mode to 'Copy' to proceed."
+                    ),
+                },
+            )
+
+    specs = [a.model_dump() for a in req.albums]
+    job = get_job_store().run_in_background(
+        "albums_export",
+        lambda cb: export_albums(root, target, specs, mode=req.mode, progress_cb=cb),
+    )
+    return job
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

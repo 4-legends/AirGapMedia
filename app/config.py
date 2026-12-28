@@ -23,11 +23,14 @@ STATIC_DIR: Path = PROJECT_ROOT / "static"
 QUARANTINE_DIR_NAME: str = "_quarantine"
 UPSCALED_DIR_NAME: str = "_upscaled_4k"
 DEBLURRED_DIR_NAME: str = "_deblurred"
+ALBUM_MANIFEST_NAME: str = ".airgap_album_manifest.json"
 
 SKIP_DIRS: frozenset[str] = frozenset({
     QUARANTINE_DIR_NAME,
     UPSCALED_DIR_NAME,
     DEBLURRED_DIR_NAME,
+    "PlexLibraries",
+    "plexlibraries",
     ".git",
     "__pycache__",
     ".venv",

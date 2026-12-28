@@ -11,7 +11,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 from pillow_heif import register_heif_opener
 
-from app.config import IMAGE_EXTENSIONS, JUNK_DIR_NAMES, SKIP_DIRS
+from app.config import ALBUM_MANIFEST_NAME, IMAGE_EXTENSIONS, JUNK_DIR_NAMES, SKIP_DIRS
 
 register_heif_opener()
 
@@ -131,6 +131,12 @@ def iter_files(root_dir: Path, skip_junk_dirs: bool = False) -> list[Path]:
 
     collected: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
+        base = Path(dirpath)
+        # Skip managed album export libraries so exported hardlinks are never re-ingested.
+        if base != root and ALBUM_MANIFEST_NAME in filenames:
+            dirnames[:] = []
+            continue
+
         pruned: list[str] = []
         for d in sorted(dirnames):
             low = d.lower()
@@ -141,7 +147,6 @@ def iter_files(root_dir: Path, skip_junk_dirs: bool = False) -> list[Path]:
             pruned.append(d)
         dirnames[:] = pruned
 
-        base = Path(dirpath)
         for fname in sorted(filenames):
             fpath = base / fname
             if fpath.is_symlink():

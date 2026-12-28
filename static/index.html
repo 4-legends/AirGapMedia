@@ -46,6 +46,10 @@
       3. 4K Upscaler &amp; Deblur
       <span class="tab-sub">Images, Video &amp; Fix Blur</span>
     </button>
+    <button class="tab" data-tab="albums" type="button">
+      4. Plex Albums
+      <span class="tab-sub">Date &amp; Location Organizer</span>
+    </button>
   </nav>
 
   <main class="container">
@@ -296,7 +300,96 @@
         <div id="up-batch-pagination" class="pagination hidden"></div>
       </div>
     </section>
+
+    <!-- TAB 4: PLEX ALBUMS -->
+    <section id="tab-albums" class="panel">
+      <div class="card control-card">
+        <div class="row wrap">
+          <div class="field grow">
+            <label for="alb-root">Source Media Folder Path</label>
+            <input id="alb-root" type="text" placeholder="/mnt/media/Paresh" />
+          </div>
+          <div class="field slider-field">
+            <label for="alb-gap">Time Gap: <strong id="alb-gap-val">48h</strong></label>
+            <input id="alb-gap" type="range" min="12" max="168" step="6" value="48" />
+          </div>
+          <div class="field slider-field">
+            <label for="alb-dist">Distance Jump: <strong id="alb-dist-val">50 km</strong></label>
+            <input id="alb-dist" type="range" min="10" max="200" step="5" value="50" />
+          </div>
+          <button id="alb-scan-btn" class="btn btn-primary" type="button">Build Albums</button>
+          <button id="alb-recluster-btn" class="btn btn-secondary" type="button" disabled>Re-cluster</button>
+        </div>
+        <div id="alb-progress" class="progress-wrap hidden">
+          <div class="progress-meta">
+            <span id="alb-stage">Scanning...</span>
+            <div class="actions-row">
+              <span id="alb-count"></span>
+              <button id="alb-stop-btn" class="btn btn-danger btn-sm stop-job-btn" type="button">Stop</button>
+            </div>
+          </div>
+          <div class="progress-bar"><div id="alb-bar" class="progress-fill"></div></div>
+        </div>
+      </div>
+
+      <div id="alb-results" class="hidden">
+        <div class="card">
+          <div class="row wrap">
+            <div class="field grow">
+              <label for="alb-target">Target Plex Library Folder</label>
+              <input id="alb-target" type="text" placeholder="/mnt/media/PlexLibraries/Shared_Group" />
+            </div>
+            <div class="field">
+              <label for="alb-mode">Export Mode</label>
+              <select id="alb-mode">
+                <option value="hardlink" selected>Hardlink (0 extra space, same drive)</option>
+                <option value="copy">Copy (works across drives)</option>
+              </select>
+            </div>
+            <button id="alb-export-btn" class="btn btn-primary" type="button">Export Selected Albums</button>
+          </div>
+          <div id="alb-export-summary" class="muted" style="margin-top:8px;font-size:12px;"></div>
+        </div>
+
+        <div class="card toolbar">
+          <div id="alb-summary" class="summary-inline"></div>
+          <div class="actions-row">
+            <button id="alb-select-all-btn" class="btn btn-secondary btn-sm" type="button">Include All</button>
+            <button id="alb-exclude-all-btn" class="btn btn-ghost btn-sm" type="button">Exclude All</button>
+          </div>
+        </div>
+
+        <div id="alb-grid" class="albums-grid"></div>
+        <div id="alb-pagination" class="pagination hidden"></div>
+      </div>
+    </section>
   </main>
+
+  <!-- ALBUM INSPECT MODAL -->
+  <div id="album-inspect-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2 id="alb-inspect-title">Inspect Album</h2>
+        <button id="close-alb-inspect-btn" class="btn btn-ghost btn-sm" type="button">&times;</button>
+      </div>
+      <p class="muted" style="margin:0 0 10px;font-size:12px">Uncheck any individual photo or video to exclude it from this album's export.</p>
+      <div class="modal-scroll">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th style="width:36px">Include</th>
+              <th style="width:68px">Preview</th>
+              <th>File</th>
+              <th>Captured</th>
+              <th style="text-align:right">Size</th>
+            </tr>
+          </thead>
+          <tbody id="alb-inspect-tbody"></tbody>
+        </table>
+      </div>
+      <div id="alb-inspect-pagination" class="pagination hidden"></div>
+    </div>
+  </div>
 
   <!-- QUARANTINE MODAL -->
   <div id="quarantine-modal" class="modal hidden" role="dialog" aria-modal="true">

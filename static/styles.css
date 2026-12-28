@@ -715,3 +715,71 @@ select:focus {
 .group-card.group-keep_all {
   border-left: 3px solid var(--good);
 }
+
+.albums-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 14px;
+  margin-top: 12px;
+}
+
+.album-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.album-card.is-excluded {
+  opacity: 0.52;
+}
+
+.album-collage {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 96px 96px;
+  gap: 2px;
+  background: var(--surface-2);
+}
+
+.album-collage img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  cursor: pointer;
+}
+
+.album-collage-single {
+  grid-template-columns: 1fr;
+  grid-template-rows: 194px;
+}
+
+.album-collage-video {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 194px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+
+.album-body {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.album-rename-input {
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+}
