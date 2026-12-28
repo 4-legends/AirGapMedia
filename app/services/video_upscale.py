@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import queue
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -236,12 +238,8 @@ def upscale_video(
         "-map",
         "1:a?",
     ]
-    post_vf = (
-        "atadenoise=0a=0.02:0b=0.04:1a=0.02:1b=0.04:2a=0.02:2b=0.04"
-        if preset == "slow"
-        else "hqdn3d=1.2:1.2:3:3"
-    )
-    enc_cmd += ["-vf", post_vf]
+    # Skip slow CPU-only 4K post-filters (atadenoise/hqdn3d at 3840x2160 bottlenecks GPUs to ~4 fps).
+    # In 'slow' mode, temporal pre-cleaning already runs on the low-res input stream above (16x faster).
     enc_cmd += _codec_args(codec, preset)
     enc_cmd += ["-pix_fmt", "yuv420p"]
     if meta["has_audio"]:
@@ -264,19 +262,79 @@ def upscale_video(
     dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=dec_err)
     enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=enc_err)
 
-    try:
-        assert dec_proc.stdout is not None and enc_proc.stdin is not None
-        with ThreadPoolExecutor(max_workers=len(upscalers)) as pool:
-            while True:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise JobCancelledError("Stopped by user")
+    stop_flag = threading.Event()
+    in_queue: queue.Queue[list[np.ndarray] | None] = queue.Queue(maxsize=3)
+    out_queue: queue.Queue[list[np.ndarray] | None] = queue.Queue(maxsize=3)
+    io_errors: list[BaseException] = []
+
+    def _reader() -> None:
+        assert dec_proc.stdout is not None
+        try:
+            while not stop_flag.is_set():
                 raw_frames: list[np.ndarray] = []
                 for _ in range(chunk_limit):
+                    if stop_flag.is_set():
+                        break
                     buf = dec_proc.stdout.read(frame_bytes)
                     if len(buf) < frame_bytes:
                         break
                     raw_frames.append(np.frombuffer(buf, dtype=np.uint8).reshape((in_h, in_w, 3)))
                 if not raw_frames:
+                    break
+                while not stop_flag.is_set():
+                    try:
+                        in_queue.put(raw_frames, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as exc:
+            io_errors.append(exc)
+            stop_flag.set()
+        finally:
+            try:
+                in_queue.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def _writer() -> None:
+        assert enc_proc.stdin is not None
+        try:
+            while True:
+                if stop_flag.is_set() and out_queue.empty():
+                    break
+                try:
+                    batch = out_queue.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if batch is None:
+                    break
+                for frame in batch:
+                    enc_proc.stdin.write(memoryview(frame))
+        except BaseException as exc:
+            io_errors.append(exc)
+            stop_flag.set()
+
+    reader_t = threading.Thread(target=_reader, daemon=True, name="vid-reader")
+    writer_t = threading.Thread(target=_writer, daemon=True, name="vid-writer")
+
+    try:
+        assert dec_proc.stdout is not None and enc_proc.stdin is not None
+        reader_t.start()
+        writer_t.start()
+        with ThreadPoolExecutor(max_workers=len(upscalers)) as pool:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    stop_flag.set()
+                    raise JobCancelledError("Stopped by user")
+                if io_errors:
+                    raise io_errors[0]
+                try:
+                    raw_frames = in_queue.get(timeout=0.2)
+                except queue.Empty:
+                    if not reader_t.is_alive() and in_queue.empty():
+                        break
+                    continue
+                if raw_frames is None:
                     break
 
                 if len(upscalers) == 1 or len(raw_frames) == 1:
@@ -291,8 +349,17 @@ def upscale_video(
                     ]
                     out_frames = [frame for f in futs for frame in f.result()]
 
-                for frame in out_frames:
-                    enc_proc.stdin.write(frame.tobytes())
+                while not stop_flag.is_set():
+                    if cancel_event is not None and cancel_event.is_set():
+                        stop_flag.set()
+                        raise JobCancelledError("Stopped by user")
+                    try:
+                        out_queue.put(out_frames, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+                if io_errors:
+                    raise io_errors[0]
 
                 frames_done += len(out_frames)
                 if progress_cb is not None:
@@ -301,6 +368,12 @@ def upscale_video(
                         current=frames_done,
                         total=max(est_frames, frames_done),
                     )
+
+        out_queue.put(None)
+        reader_t.join(timeout=10)
+        writer_t.join(timeout=30)
+        if io_errors:
+            raise io_errors[0]
 
         enc_proc.stdin.close()
         dec_rc = dec_proc.wait()
@@ -313,6 +386,7 @@ def upscale_video(
             dest.unlink(missing_ok=True)
             raise RuntimeError(f"ffmpeg video upscale failed (dec={dec_rc}, enc={enc_rc}): {err_msg}")
     except Exception as exc:
+        stop_flag.set()
         for pipe in (dec_proc.stdout, enc_proc.stdin):
             if pipe is not None:
                 try:
@@ -327,6 +401,8 @@ def upscale_video(
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=5)
+        reader_t.join(timeout=2)
+        writer_t.join(timeout=2)
         dest.unlink(missing_ok=True)
         if isinstance(exc, BrokenPipeError):
             dec_err.seek(0)

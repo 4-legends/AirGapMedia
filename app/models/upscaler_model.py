@@ -158,54 +158,70 @@ class Upscaler4K:
         self.model = descriptor.model.eval()
         self.use_half = self.device.type == "cuda"
         if self.use_half:
+            torch.backends.cudnn.benchmark = True
             self.model = self.model.half()
+
+    @staticmethod
+    def _resize_gpu_batch(out: torch.Tensor, target_w: int, target_h: int) -> torch.Tensor:
+        """Resize (N, C, H, W) tensor on GPU before transferring uint8 bytes to CPU."""
+        if out.shape[3] == target_w and out.shape[2] == target_h:
+            return out
+        if out.shape[3] > target_w or out.shape[2] > target_h:
+            return torch.nn.functional.interpolate(out, size=(target_h, target_w), mode="area")
+        return torch.nn.functional.interpolate(out, size=(target_h, target_w), mode="bicubic", align_corners=False)
 
     def upscale_rgb_frames(
         self,
         frames_rgb: list[np.ndarray],
         target_size: tuple[int, int],
     ) -> list[np.ndarray]:
-        """Upscale a batch of HxWx3 uint8 RGB frames and resize each to target_size (w, h)."""
+        """Upscale a batch of HxWx3 uint8 RGB frames on GPU and resize on GPU to target_size (w, h)."""
         if not frames_rgb:
             return []
         target_w, target_h = target_size
         h, w = frames_rgb[0].shape[:2]
+        max_side = max(h, w)
+        is_fast = getattr(self, "variant", "quality") == "fast"
 
-        # Batched single-pass GPU path for small/old videos (<=512px) is dramatically faster.
-        if max(h, w) <= 512:
-            batch_np = np.stack(frames_rgb, axis=0)
-            tensor = torch.from_numpy(batch_np).to(self.device, non_blocking=True)
-            tensor = tensor.permute(0, 3, 1, 2).float().div_(255.0)
-            if self.use_half:
-                tensor = tensor.half()
-            with torch.inference_mode():
-                out = self.model(tensor).float().clamp(0.0, 1.0).mul_(255.0).round().byte()
-            out_np = out.permute(0, 2, 3, 1).cpu().numpy()
+        # Full-frame batched GPU path: compact fast model handles up to 1080p without tiling;
+        # heavier RRDBNet quality model handles up to 720p without tiling on 24GB GPUs.
+        max_full_side = 1920 if (is_fast and self.use_half) else (720 if self.use_half else 512)
+        if max_side <= max_full_side:
+            sub_batch = 8 if max_side <= 512 else (4 if max_side <= 1280 else 2)
             results: list[np.ndarray] = []
-            for frame in out_np:
-                if frame.shape[1] != target_w or frame.shape[0] != target_h:
-                    interp = cv2.INTER_AREA if frame.shape[1] > target_w else cv2.INTER_CUBIC
-                    frame = cv2.resize(frame, (target_w, target_h), interpolation=interp)
-                results.append(np.ascontiguousarray(frame))
+            for start in range(0, len(frames_rgb), sub_batch):
+                chunk = frames_rgb[start : start + sub_batch]
+                batch_np = np.stack(chunk, axis=0)
+                tensor = torch.from_numpy(batch_np).to(self.device, non_blocking=True)
+                tensor = tensor.permute(0, 3, 1, 2).float().div_(255.0)
+                if self.use_half:
+                    tensor = tensor.half()
+                with torch.inference_mode():
+                    out = self.model(tensor).float().clamp(0.0, 1.0)
+                    out = self._resize_gpu_batch(out, target_w, target_h)
+                    out_u8 = out.clamp(0.0, 1.0).mul_(255.0).round().byte().permute(0, 2, 3, 1).cpu().numpy()
+                for frame in out_u8:
+                    results.append(np.ascontiguousarray(frame))
             return results
 
-        # Tiled inference for HD/1080p+ frames to keep VRAM bounded.
+        # Tiled inference for 1080p+ quality mode or >1080p frames, using larger 1024px tiles on CUDA.
+        tile_sz = 1024 if self.use_half else 512
         results = []
         for frame_rgb in frames_rgb:
-            arr = np.asarray(frame_rgb, dtype=np.float32) / 255.0
-            tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(self.device, non_blocking=True)
+            tensor = torch.from_numpy(np.ascontiguousarray(frame_rgb)).to(self.device, non_blocking=True)
+            tensor = tensor.permute(2, 0, 1).unsqueeze(0).float().div_(255.0)
             up_tensor = tiled_upscale_tensor(
                 self.model,
                 tensor,
                 scale=self.scale,
-                tile_size=512,
+                tile_size=tile_sz,
                 tile_pad=32,
                 use_half=self.use_half,
             )
-            frame = (up_tensor.squeeze(0).permute(1, 2, 0).numpy() * 255.0).round().clip(0, 255).astype(np.uint8)
-            if frame.shape[1] != target_w or frame.shape[0] != target_h:
-                interp = cv2.INTER_AREA if frame.shape[1] > target_w else cv2.INTER_CUBIC
-                frame = cv2.resize(frame, (target_w, target_h), interpolation=interp)
+            up_gpu = up_tensor.to(self.device, non_blocking=True) if self.use_half else up_tensor
+            with torch.inference_mode():
+                resized = self._resize_gpu_batch(up_gpu, target_w, target_h)
+                frame = resized.clamp(0.0, 1.0).mul_(255.0).round().byte().squeeze(0).permute(1, 2, 0).cpu().numpy()
             results.append(np.ascontiguousarray(frame))
         return results
 
