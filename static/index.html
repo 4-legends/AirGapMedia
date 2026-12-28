@@ -176,22 +176,23 @@
         </div>
 
         <div id="up-upload-box" class="dropzone">
-          <input id="up-file-input" type="file" accept="image/*,.heic,.heif" />
-          <p id="up-file-label">Drop or select an image (JPG, PNG, WebP, HEIC)</p>
+          <input id="up-file-input" type="file" accept="image/*,video/*,.heic,.heif,.mp4,.mov,.m4v,.mkv,.avi,.webm,.3gp" />
+          <p id="up-file-label">Drop or select a photo or video (JPG, PNG, HEIC, MP4, MOV...)</p>
         </div>
 
         <div id="up-path-box" class="field hidden" style="margin-top: 12px;">
-          <label id="up-path-label" for="up-path-input">Image File Path</label>
-          <input id="up-path-input" type="text" placeholder="/path/to/photo.jpg" />
+          <label id="up-path-label" for="up-path-input">File or Folder Path</label>
+          <input id="up-path-input" type="text" placeholder="/path/to/media" />
         </div>
 
         <div class="row wrap" style="margin-top: 12px;">
           <div id="up-task-field" class="field">
             <label for="up-task">Task</label>
             <select id="up-task">
-              <option value="image_4k" selected>Upscale Image to 4K (RealESRGAN_x4plus)</option>
-              <option value="image_deblur">Fix Blurry Image (Auto: NAFNet / Diffusion Rescue)</option>
-              <option value="video_4k">Upscale Video to 4K (ffmpeg + RealESRGAN)</option>
+              <option value="auto_4k" selected>Auto: Photos + Videos to 4K (Parallel Multi-GPU)</option>
+              <option value="image_4k">Photos Only &mdash; Upscale to 4K (RealESRGAN_x4plus)</option>
+              <option value="image_deblur">Photos Only &mdash; Fix Blurry Image (NAFNet / Diffusion)</option>
+              <option value="video_4k">Videos Only &mdash; Upscale to 4K (ffmpeg + RealESRGAN)</option>
             </select>
           </div>
           <div id="up-target-mode-field" class="field">
@@ -222,14 +223,14 @@
             <input id="up-restore-faces" type="checkbox" />
             <span>Restore blurry faces (GFPGANv1.4)</span>
           </label>
-          <div id="up-video-preset-field" class="field hidden">
+          <div id="up-video-preset-field" class="field">
             <label for="up-video-preset">Video Approach</label>
             <select id="up-video-preset">
               <option value="fast" selected>Fast — Modern Phone Video (realesr-general-x4v3)</option>
               <option value="slow">Slow — Old Video Restoration (RealESRGAN_x4plus + temporal denoise)</option>
             </select>
           </div>
-          <div id="up-video-codec-field" class="field hidden">
+          <div id="up-video-codec-field" class="field">
             <label for="up-video-codec">Video Codec</label>
             <select id="up-video-codec">
               <option value="hevc_nvenc" selected>HEVC / H.265 (NVENC GPU)</option>
@@ -237,6 +238,14 @@
               <option value="libx264">H.264 (CPU libx264)</option>
             </select>
           </div>
+          <label id="up-video-stabilize-field" class="checkbox-field">
+            <input id="up-video-stabilize" type="checkbox" />
+            <span>Stabilize shaky video (2-pass vidstab)</span>
+          </label>
+          <label id="up-video-night-field" class="checkbox-field">
+            <input id="up-video-night" type="checkbox" />
+            <span>Night / low-light video denoise &amp; sharpen</span>
+          </label>
           <label id="up-enhance-4k-field" class="checkbox-field">
             <input id="up-enhance-4k" type="checkbox" checked />
             <span>Enhance files already &ge; 4K</span>

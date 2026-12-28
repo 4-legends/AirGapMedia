@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app.config import OUTPUTS_DIR, STATIC_DIR
-from app.media import is_path_within, load_image_rgb, make_thumbnail_bytes, probe_image, unique_path
+from app.media import is_image_file, is_path_within, load_image_rgb, make_thumbnail_bytes, probe_image, unique_path
 from app.models.manager import get_model_manager
 from app.quarantine import (
     list_quarantine,
@@ -35,7 +35,7 @@ from app.services.albums import (
 from app.services.duplicates import recluster_cached, scan_duplicates
 from app.services.jobs import JobBusyError, get_job_store
 from app.services.triage import scan_backup
-from app.services.upscale import upscale_folder, upscale_single_file
+from app.services.upscale import upscale_folder, upscale_media_folder, upscale_single_file
 from app.services.video_upscale import is_video_file, upscale_video, upscale_video_folder
 
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -127,6 +127,21 @@ class UpscaleVideoRequest(BaseModel):
     mode: str = Field(default="4k", pattern="^(4k|4x)$")
     codec: str = Field(default="hevc_nvenc", pattern="^(hevc_nvenc|h264_nvenc|libx264)$")
     enhance_existing_4k: bool = False
+    stabilize: bool = False
+    night_denoise: bool = False
+
+
+class UpscaleAutoRequest(BaseModel):
+    path: str
+    mode: str = Field(default="4k", pattern="^(4k|4x)$")
+    output_format: str = Field(default="png", pattern="^(png|jpg|jpeg|webp)$")
+    enhance_existing_4k: bool = False
+    blur_correction: str = Field(default="off", pattern="^(off|auto|always|diffusion)$")
+    restore_faces: bool = False
+    preset: str = Field(default="fast", pattern="^(fast|slow)$")
+    codec: str = Field(default="hevc_nvenc", pattern="^(hevc_nvenc|h264_nvenc|libx264)$")
+    stabilize: bool = False
+    night_denoise: bool = False
 
 
 class QuarantineMoveRequest(BaseModel):
@@ -332,6 +347,8 @@ async def api_upscale_video_upload(
     mode: str = Form("4k"),
     codec: str = Form("hevc_nvenc"),
     enhance_existing_4k: bool = Form(True),
+    stabilize: bool = Form(False),
+    night_denoise: bool = Form(False),
 ) -> dict[str, Any]:
     if preset not in {"fast", "slow"}:
         raise HTTPException(status_code=400, detail="preset must be 'fast' or 'slow'")
@@ -355,6 +372,8 @@ async def api_upscale_video_upload(
             mode=mode,
             codec=codec,
             enhance_existing_4k=enhance_existing_4k,
+            stabilize=stabilize,
+            night_denoise=night_denoise,
             progress_cb=cb,
         ),
     )
@@ -374,6 +393,8 @@ async def api_upscale_video(req: UpscaleVideoRequest) -> dict[str, Any]:
                 mode=req.mode,
                 codec=req.codec,
                 enhance_existing_4k=req.enhance_existing_4k,
+                stabilize=req.stabilize,
+                night_denoise=req.night_denoise,
                 progress_cb=cb,
             ),
         )
@@ -392,10 +413,79 @@ async def api_upscale_video(req: UpscaleVideoRequest) -> dict[str, Any]:
                 mode=req.mode,
                 codec=req.codec,
                 enhance_existing_4k=req.enhance_existing_4k,
+                stabilize=req.stabilize,
+                night_denoise=req.night_denoise,
                 progress_cb=cb,
             ),
         )
         return {"mode": "video", **job}
+
+    raise HTTPException(status_code=400, detail=f"Path does not exist: {req.path}")
+
+
+@app.post("/api/upscale/auto")
+async def api_upscale_auto(req: UpscaleAutoRequest) -> dict[str, Any]:
+    """Auto-detect photos and videos in a path or folder and run the right 4K pipeline on each."""
+    target = Path(req.path).expanduser()
+    if target.is_dir():
+        root = register_allowed_root(target)
+        job = get_job_store().run_in_background(
+            "upscale_mixed_batch",
+            lambda cb: upscale_media_folder(
+                root,
+                mode=req.mode,
+                output_format=req.output_format,
+                enhance_existing_4k=req.enhance_existing_4k,
+                blur_correction=req.blur_correction,
+                restore_faces=req.restore_faces,
+                video_preset=req.preset,
+                video_codec=req.codec,
+                stabilize=req.stabilize,
+                night_denoise=req.night_denoise,
+                progress_cb=cb,
+            ),
+        )
+        return {"mode": "mixed_batch", **job}
+
+    if target.is_file():
+        resolved = target.resolve()
+        register_allowed_root(resolved.parent)
+        if is_video_file(resolved):
+            job = get_job_store().run_in_background(
+                "upscale_video",
+                lambda cb: upscale_video(
+                    resolved,
+                    preset=req.preset,
+                    mode=req.mode,
+                    codec=req.codec,
+                    enhance_existing_4k=req.enhance_existing_4k,
+                    stabilize=req.stabilize,
+                    night_denoise=req.night_denoise,
+                    progress_cb=cb,
+                ),
+            )
+            return {"mode": "video", **job}
+        if is_image_file(resolved):
+            try:
+                res = await _run_exclusive(
+                    "upscale_single",
+                    upscale_single_file,
+                    resolved,
+                    None,
+                    req.mode,
+                    req.output_format,
+                    req.enhance_existing_4k,
+                    None,
+                    None,
+                    "quality",
+                    req.blur_correction,
+                    None,
+                    req.restore_faces,
+                )
+                return {"mode": "single", "result": res}
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=f"Unsupported media extension: {resolved.suffix}")
 
     raise HTTPException(status_code=400, detail=f"Path does not exist: {req.path}")
 

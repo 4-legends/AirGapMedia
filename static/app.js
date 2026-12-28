@@ -786,35 +786,48 @@ $("quarantine-dups-btn").addEventListener("click", async () => {
 });
 
 // --- TAB 3: 4K UPSCALER & DEBLUR ---
+const VIDEO_EXT_RE = /\.(mp4|mov|m4v|mkv|avi|webm|3gp)$/i;
+
 function defaultUploadPrompt() {
-  return $("up-task").value === "video_4k"
-    ? "Drop or select a video (MP4, MOV, M4V, MKV, AVI, WebM, 3GP)"
-    : "Drop or select an image (JPG, PNG, WebP, HEIC)";
+  const task = $("up-task").value;
+  if (task === "auto_4k") return "Drop or select a photo or video (JPG, PNG, HEIC, MP4, MOV...)";
+  if (task === "video_4k") return "Drop or select a video (MP4, MOV, M4V, MKV, AVI, WebM, 3GP)";
+  return "Drop or select an image (JPG, PNG, WebP, HEIC)";
 }
 
 function syncUpscalerControls() {
   const task = $("up-task").value;
+  const isAuto = task === "auto_4k";
   const isVideo = task === "video_4k";
   const isDeblur = task === "image_deblur";
+  const showImageOpts = !isVideo;
+  const showVideoOpts = isAuto || isVideo;
+
   $("up-upload-box").classList.toggle("hidden", state.upscaleMode !== "upload");
   $("up-path-box").classList.toggle("hidden", state.upscaleMode === "upload");
   $("up-target-mode-field").classList.toggle("hidden", isDeblur);
   $("up-enhance-4k-field").classList.toggle("hidden", isDeblur);
-  $("up-format-field").classList.toggle("hidden", isVideo);
-  $("up-blur-correction-field").classList.toggle("hidden", isVideo);
-  $("up-restore-faces-field").classList.toggle("hidden", isVideo);
-  $("up-video-preset-field").classList.toggle("hidden", !isVideo);
-  $("up-video-codec-field").classList.toggle("hidden", !isVideo);
+  $("up-format-field").classList.toggle("hidden", !showImageOpts);
+  $("up-blur-correction-field").classList.toggle("hidden", !showImageOpts);
+  $("up-restore-faces-field").classList.toggle("hidden", !showImageOpts);
+  $("up-video-preset-field").classList.toggle("hidden", !showVideoOpts);
+  $("up-video-codec-field").classList.toggle("hidden", !showVideoOpts);
+  $("up-video-stabilize-field").classList.toggle("hidden", !showVideoOpts);
+  $("up-video-night-field").classList.toggle("hidden", !showVideoOpts);
   $("up-run-btn").textContent = isDeblur
     ? "Fix Blurry Image"
     : isVideo
       ? "Upscale Video to 4K"
-      : "Upscale to 4K";
+      : isAuto
+        ? "Auto Upscale to 4K"
+        : "Upscale to 4K";
 
   const fileInput = $("up-file-input");
-  const wantAccept = isVideo
-    ? "video/*,.mp4,.mov,.m4v,.mkv,.avi,.webm,.3gp"
-    : "image/*,.heic,.heif";
+  const wantAccept = isAuto
+    ? "image/*,video/*,.heic,.heif,.mp4,.mov,.m4v,.mkv,.avi,.webm,.3gp"
+    : isVideo
+      ? "video/*,.mp4,.mov,.m4v,.mkv,.avi,.webm,.3gp"
+      : "image/*,.heic,.heif";
   if (fileInput.accept !== wantAccept) {
     fileInput.accept = wantAccept;
     fileInput.value = "";
@@ -823,10 +836,15 @@ function syncUpscalerControls() {
 
   if (state.upscaleMode === "batch_folder") {
     const outSub = isDeblur ? "_deblurred" : "_upscaled_4k";
-    $("up-path-label").textContent = isVideo
-      ? `Video Folder Path (outputs MP4s into <folder>/${outSub}/)`
-      : `Folder Path (outputs into <folder>/${outSub}/)`;
-    $("up-path-input").placeholder = isVideo ? "/path/to/videos" : "/path/to/photos";
+    $("up-path-label").textContent = isAuto
+      ? `Media Folder Path (auto-detects photos & videos into <folder>/${outSub}/)`
+      : isVideo
+        ? `Video Folder Path (outputs MP4s into <folder>/${outSub}/)`
+        : `Folder Path (outputs into <folder>/${outSub}/)`;
+    $("up-path-input").placeholder = isAuto ? "/path/to/media_folder" : isVideo ? "/path/to/videos" : "/path/to/photos";
+  } else if (isAuto) {
+    $("up-path-label").textContent = "Photo or Video File Path";
+    $("up-path-input").placeholder = "/path/to/photo_or_video";
   } else if (isVideo) {
     $("up-path-label").textContent = "Video File Path (outputs MP4 into <folder>/_upscaled_4k/)";
     $("up-path-input").placeholder = "/path/to/old_video.mp4";
@@ -853,6 +871,7 @@ $("up-file-input").addEventListener("change", (e) => {
 
 $("up-run-btn").addEventListener("click", async () => {
   const task = $("up-task").value;
+  const isAuto = task === "auto_4k";
   const isVideo = task === "video_4k";
   const isDeblur = task === "image_deblur";
   const variant = isDeblur ? "deblur" : "quality";
@@ -861,6 +880,10 @@ $("up-run-btn").addEventListener("click", async () => {
   const enhance = isDeblur ? true : $("up-enhance-4k").checked;
   const blurCorrection = isVideo ? "off" : $("up-blur-correction").value;
   const restoreFaces = !isVideo && $("up-restore-faces").checked;
+  const preset = $("up-video-preset").value;
+  const codec = $("up-video-codec").value;
+  const stabilize = $("up-video-stabilize").checked;
+  const nightDenoise = $("up-video-night").checked;
 
   $("up-run-btn").disabled = true;
   $("up-single-result").classList.add("hidden");
@@ -868,58 +891,96 @@ $("up-run-btn").addEventListener("click", async () => {
   $("up-video-result").classList.add("hidden");
 
   try {
-    if (isVideo) {
-      const preset = $("up-video-preset").value;
-      const codec = $("up-video-codec").value;
-      if (state.upscaleMode === "upload") {
-        const file = $("up-file-input").files?.[0];
-        if (!file) throw new Error("Choose a video file to upload");
+    if (state.upscaleMode === "upload") {
+      const file = $("up-file-input").files?.[0];
+      if (!file) throw new Error("Choose a file to upload");
+      const uploadAsVideo = isVideo || (isAuto && (file.type.startsWith("video/") || VIDEO_EXT_RE.test(file.name)));
+      if (uploadAsVideo) {
         const form = new FormData();
         form.append("file", file);
         form.append("preset", preset);
         form.append("mode", mode);
         form.append("codec", codec);
         form.append("enhance_existing_4k", String(enhance));
+        form.append("stabilize", String(stabilize));
+        form.append("night_denoise", String(nightDenoise));
         updateProgressUI("up", { stage: "Uploading video...", current: 0, total: 1 });
         const data = await apiJson("/api/upscale/video/upload", { method: "POST", body: form });
         const res = await pollJob(data.job_id, (j) => updateProgressUI("up", j));
         $("up-progress").classList.add("hidden");
         if (res) showVideoUpscale(res);
       } else {
-        const targetPath = $("up-path-input").value.trim();
-        if (!targetPath) throw new Error("Enter a video file or folder path");
-        const data = await apiJson("/api/upscale/video", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ path: targetPath, preset, mode, codec, enhance_existing_4k: enhance }),
-        });
+        const form = new FormData();
+        form.append("file", file);
+        form.append("mode", mode);
+        form.append("output_format", outputFormat);
+        form.append("enhance_existing_4k", String(enhance));
+        form.append("variant", variant);
+        form.append("blur_correction", blurCorrection);
+        form.append("restore_faces", String(restoreFaces));
+        const stageMsg = isDeblur
+          ? "Restoring blurry photo (NAFNet / Diffusion Rescue) on GPU..."
+          : blurCorrection !== "off" || restoreFaces
+            ? "Restoring & upscaling to 4K on GPU..."
+            : "Upscaling with RealESRGAN_x4plus on GPU...";
+        updateProgressUI("up", { stage: stageMsg, current: 0, total: 1 });
+        const data = await apiJson("/api/upscale/upload", { method: "POST", body: form });
+        $("up-progress").classList.add("hidden");
+        showSingleUpscale(data.result);
+      }
+    } else if (isAuto) {
+      const targetPath = $("up-path-input").value.trim();
+      if (!targetPath) throw new Error("Enter a photo, video, or folder path");
+      const data = await apiJson("/api/upscale/auto", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          path: targetPath,
+          mode,
+          output_format: outputFormat,
+          enhance_existing_4k: enhance,
+          blur_correction: blurCorrection,
+          restore_faces: restoreFaces,
+          preset,
+          codec,
+          stabilize,
+          night_denoise: nightDenoise,
+        }),
+      });
+      if (data.mode === "mixed_batch") {
         const res = await pollJob(data.job_id, (j) => updateProgressUI("up", j));
         $("up-progress").classList.add("hidden");
-        if (res) {
-          if (data.mode === "video_batch") showBatchUpscale(res, true);
-          else showVideoUpscale(res);
-        }
+        if (res) showBatchUpscale(res, false);
+      } else if (data.mode === "video") {
+        const res = await pollJob(data.job_id, (j) => updateProgressUI("up", j));
+        $("up-progress").classList.add("hidden");
+        if (res) showVideoUpscale(res);
+      } else {
+        $("up-progress").classList.add("hidden");
+        showSingleUpscale(data.result);
       }
-    } else if (state.upscaleMode === "upload") {
-      const file = $("up-file-input").files?.[0];
-      if (!file) throw new Error("Choose an image file to upload");
-      const form = new FormData();
-      form.append("file", file);
-      form.append("mode", mode);
-      form.append("output_format", outputFormat);
-      form.append("enhance_existing_4k", String(enhance));
-      form.append("variant", variant);
-      form.append("blur_correction", blurCorrection);
-      form.append("restore_faces", String(restoreFaces));
-      const stageMsg = isDeblur
-        ? "Restoring blurry photo (NAFNet / Diffusion Rescue) on GPU..."
-        : blurCorrection !== "off" || restoreFaces
-          ? "Restoring & upscaling to 4K on GPU..."
-          : "Upscaling with RealESRGAN_x4plus on GPU...";
-      updateProgressUI("up", { stage: stageMsg, current: 0, total: 1 });
-      const data = await apiJson("/api/upscale/upload", { method: "POST", body: form });
+    } else if (isVideo) {
+      const targetPath = $("up-path-input").value.trim();
+      if (!targetPath) throw new Error("Enter a video file or folder path");
+      const data = await apiJson("/api/upscale/video", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          path: targetPath,
+          preset,
+          mode,
+          codec,
+          enhance_existing_4k: enhance,
+          stabilize,
+          night_denoise: nightDenoise,
+        }),
+      });
+      const res = await pollJob(data.job_id, (j) => updateProgressUI("up", j));
       $("up-progress").classList.add("hidden");
-      showSingleUpscale(data.result);
+      if (res) {
+        if (data.mode === "video_batch") showBatchUpscale(res, true);
+        else showVideoUpscale(res);
+      }
     } else {
       const targetPath = $("up-path-input").value.trim();
       if (!targetPath) throw new Error("Enter a file or folder path");
@@ -1039,14 +1100,15 @@ function renderBatchUpscale() {
   const frag = document.createDocumentFragment();
   for (const r of pageRows) {
     const tr = document.createElement("tr");
+    const rowIsVideo = r.media_type ? r.media_type === "video" : isVideo;
     const previewSrc = r.output_path || r.input_path;
     const name = r.input_path.split("/").pop();
-    const previewCell = isVideo
+    const previewCell = rowIsVideo
       ? `<div class="file-badge">${esc((name.split(".").pop() || "VID").slice(0, 5).toUpperCase())}</div>`
       : `<img class="thumb" src="${imageUrl(previewSrc, 1)}" loading="lazy" alt="" />`;
     const actionCell = !r.output_path
       ? "-"
-      : isVideo
+      : rowIsVideo
         ? `<a class="btn btn-secondary btn-sm" href="/api/download?path=${encodeURIComponent(r.output_path)}" download>Download</a>`
         : `<button class="btn btn-secondary btn-sm batch-compare-btn" type="button">Compare</button>`;
 

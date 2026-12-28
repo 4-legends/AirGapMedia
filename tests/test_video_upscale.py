@@ -152,3 +152,60 @@ def test_upscale_video_folder_batch_and_cancel(tmp_path: Path) -> None:
     )
     assert cancelled["cancelled"] is True
     assert cancelled["upscaled_count"] == 0
+
+
+def test_video_stabilize_night_denoise_and_parallel_mixed_folder(tmp_path: Path) -> None:
+    import torch
+    import torch.nn as nn
+    from PIL import Image
+
+    from app.models.upscaler_model import Upscaler4K
+    from app.services.upscale import upscale_media_folder
+
+    folder = tmp_path / "mixed"
+    folder.mkdir()
+    Image.new("RGB", (32, 24), (80, 120, 160)).save(folder / "photo.png", format="PNG")
+    _make_sample_video(folder / "night_shaky.mp4", size="160x120", duration="0.4")
+
+    class _Dummy2x(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.nn.functional.interpolate(x, scale_factor=2, mode="bilinear", align_corners=False)
+
+    img_up = object.__new__(Upscaler4K)
+    img_up.device = torch.device("cpu")
+    img_up.scale = 2
+    img_up.variant = "quality"
+    img_up.model = _Dummy2x().eval()
+    img_up.use_half = False
+
+    class _DualStubManager:
+        devices = [torch.device("cpu"), torch.device("cpu")]
+
+        def unload_all(self, except_key=None) -> None:
+            pass
+
+        def get_upscaler(self, device=None, variant="quality"):
+            return _StubVideoUpscaler() if variant == "fast" else img_up
+
+        def get_upscalers(self, variant="quality"):
+            return [_StubVideoUpscaler()] if variant == "fast" else [img_up]
+
+    res = upscale_media_folder(
+        folder,
+        mode="4x",
+        output_format="png",
+        video_preset="fast",
+        video_codec="libx264",
+        stabilize=True,
+        night_denoise=True,
+        manager=_DualStubManager(),
+    )
+    assert res["total_images"] == 1
+    assert res["total_videos"] == 1
+    assert res["upscaled_count"] == 2
+    assert res["error_count"] == 0
+    by_type = {r["media_type"]: r for r in res["results"]}
+    assert Path(by_type["image"]["output_path"]).is_file()
+    assert Path(by_type["video"]["output_path"]).is_file()
+    assert by_type["video"]["stabilized"] is True
+    assert by_type["video"]["night_denoised"] is True

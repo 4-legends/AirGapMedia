@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 import shutil
 import subprocess
@@ -156,10 +157,13 @@ def upscale_video(
     mode: str = "4k",
     codec: str = "hevc_nvenc",
     enhance_existing_4k: bool = False,
+    stabilize: bool = False,
+    night_denoise: bool = False,
     progress_cb: Callable[..., None] | None = None,
     manager: ModelManager | None = None,
+    upscalers: list[Any] | None = None,
 ) -> dict[str, Any]:
-    """Stream-upscale a video to 4K across all GPUs with 'fast' or 'slow' restoration preset."""
+    """Stream-upscale a video to 4K across all GPUs with optional 2-pass stabilization and night denoise."""
     if preset not in {"fast", "slow"}:
         raise ValueError("preset must be 'fast' or 'slow'")
     if mode not in {"4k", "4x"}:
@@ -183,6 +187,9 @@ def upscale_video(
             "frames_processed": 0,
             "preset": preset,
             "codec": codec,
+            "stabilized": False,
+            "night_denoised": False,
+            "media_type": "video",
             "skipped": True,
             "reason": "Already >= 4K resolution (3840px+)",
             "elapsed_sec": 0.0,
@@ -203,17 +210,66 @@ def upscale_video(
     if dest == src:
         raise ValueError("Refusing to overwrite input video; output_path must differ from input_path")
 
+    cancel_event = getattr(progress_cb, "cancel_event", None)
+    trf_path: Path | None = None
+    if stabilize:
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("Stopped by user")
+        if progress_cb is not None:
+            progress_cb(stage="Analyzing camera shake (vidstab pass 1/2)", current=0, total=meta["est_frames"])
+        trf_fd, trf_name = tempfile.mkstemp(prefix="airgap_vidstab_", suffix=".trf")
+        os.close(trf_fd)
+        trf_path = Path(trf_name)
+        safe_trf = str(trf_path).replace("\\", "/").replace(":", "\\:")
+        detect_proc = subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(src),
+                "-vf",
+                f"vidstabdetect=shakiness=6:accuracy=10:result='{safe_trf}'",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if detect_proc.returncode != 0:
+            trf_path.unlink(missing_ok=True)
+            raise RuntimeError(f"ffmpeg vidstabdetect failed: {detect_proc.stderr.strip()}")
+
     variant = "fast" if preset == "fast" else "quality"
-    mgr = manager or get_model_manager()
-    mgr.unload_all(except_key=f"upscaler:{variant}:")
-    if progress_cb is not None:
-        progress_cb(stage=f"Loading {preset} video model", current=0, total=meta["est_frames"])
-    upscalers = mgr.get_upscalers(variant=variant)
+    if upscalers is None:
+        mgr = manager or get_model_manager()
+        mgr.unload_all(except_key=f"upscaler:{variant}:")
+        if progress_cb is not None:
+            progress_cb(stage=f"Loading {preset} video model", current=0, total=meta["est_frames"])
+        upscalers = mgr.get_upscalers(variant=variant)
+
+    dec_filters: list[str] = []
+    if trf_path is not None:
+        safe_trf = str(trf_path).replace("\\", "/").replace(":", "\\:")
+        dec_filters.append(f"vidstabtransform=input='{safe_trf}':smoothing=15:optzoom=1:interpol=bicubic")
+    if night_denoise:
+        # Clean night ISO grain, temporal shimmer, and mild softness at low input res before SR.
+        dec_filters.append(
+            "deblock=filter=weak:block=4,"
+            "hqdn3d=3:2:5:4,"
+            "atadenoise=0a=0.04:0b=0.08:1a=0.04:1b=0.08:2a=0.04:2b=0.08,"
+            "unsharp=3:3:0.5:3:3:0.0"
+        )
+    elif preset == "slow":
+        # Clean old compression blocks and temporal grain before SR to minimize flicker.
+        dec_filters.append("deblock=filter=weak:block=4,atadenoise=0a=0.03:0b=0.06:1a=0.03:1b=0.06:2a=0.03:2b=0.06")
 
     dec_cmd = [ffmpeg, "-v", "error", "-i", str(src)]
-    if preset == "slow":
-        # Clean old compression blocks and temporal grain before SR to minimize flicker.
-        dec_cmd += ["-vf", "deblock=filter=weak:block=4,atadenoise=0a=0.03:0b=0.06:1a=0.03:1b=0.06:2a=0.03:2b=0.06"]
+    if dec_filters:
+        dec_cmd += ["-vf", ",".join(dec_filters)]
     dec_cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
 
     enc_cmd = [
@@ -413,6 +469,8 @@ def upscale_video(
     finally:
         dec_err.close()
         enc_err.close()
+        if trf_path is not None:
+            trf_path.unlink(missing_ok=True)
 
     elapsed = round(time.perf_counter() - t0, 2)
     return {
@@ -429,6 +487,9 @@ def upscale_video(
         "preset": preset,
         "codec": codec,
         "mode": mode,
+        "stabilized": stabilize,
+        "night_denoised": night_denoise,
+        "media_type": "video",
         "skipped": False,
         "elapsed_sec": elapsed,
     }
@@ -440,8 +501,11 @@ def upscale_video_folder(
     mode: str = "4k",
     codec: str = "hevc_nvenc",
     enhance_existing_4k: bool = False,
+    stabilize: bool = False,
+    night_denoise: bool = False,
     progress_cb: Callable[..., None] | None = None,
     manager: ModelManager | None = None,
+    upscalers: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Batch upscale all videos inside folder_path into <folder>/_upscaled_4k/."""
     root = Path(folder_path).resolve()
@@ -499,8 +563,11 @@ def upscale_video_folder(
                 mode=mode,
                 codec=codec,
                 enhance_existing_4k=enhance_existing_4k,
+                stabilize=stabilize,
+                night_denoise=night_denoise,
                 progress_cb=_vid_progress,
                 manager=mgr,
+                upscalers=upscalers,
             )
             results.append(res)
         except JobCancelledError:

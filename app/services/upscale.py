@@ -116,6 +116,7 @@ def upscale_single_file(
         output_format=output_format,
         **extra_kwargs,
     )
+    res["media_type"] = "image"
     res["skipped"] = False
     res["elapsed_sec"] = round(time.perf_counter() - t0, 2)
     return res
@@ -165,6 +166,7 @@ def upscale_folder(
     variant: str = "quality",
     blur_correction: str = "off",
     restore_faces: bool = False,
+    upscalers: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Batch upscale or deblur all images inside folder_path into _upscaled_4k/ or _deblurred/."""
     if blur_correction not in _VALID_BLUR_MODES:
@@ -186,16 +188,21 @@ def upscale_folder(
         progress_cb(stage=stage_label, current=0, total=total)
 
     mgr = manager or get_model_manager()
-    multi_stage = effective_blur != "off" or restore_faces
-    keep_prefix = "upscaler:" if multi_stage else f"upscaler:{variant}:"
-    mgr.unload_all(except_key=keep_prefix)
-    upscalers = mgr.get_upscalers(variant=variant)
+    if upscalers is None:
+        multi_stage = effective_blur != "off" or restore_faces
+        keep_prefix = "upscaler:" if multi_stage else f"upscaler:{variant}:"
+        mgr.unload_all(except_key=keep_prefix)
+        upscalers = mgr.get_upscalers(variant=variant)
     deblur_upscalers = (
-        mgr.get_upscalers(variant="deblur")
+        [mgr.get_upscaler(device=getattr(u, "device", None), variant="deblur") for u in upscalers]
         if (not is_deblur and effective_blur in {"auto", "always"})
         else [None] * len(upscalers)
     )
-    face_restorers = mgr.get_face_restorers() if restore_faces else [None] * len(upscalers)
+    face_restorers = (
+        [mgr.get_face_restorer(device=getattr(u, "device", None)) for u in upscalers]
+        if restore_faces
+        else [None] * len(upscalers)
+    )
     cancel_event = getattr(progress_cb, "cancel_event", None)
     results: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
@@ -282,6 +289,182 @@ def upscale_folder(
         "folder_path": str(root),
         "output_dir": str(out_root),
         "total_images": total,
+        "upscaled_count": upscaled_count,
+        "deblurred_count": deblurred_count,
+        "diffusion_count": diffusion_count,
+        "faces_restored_total": faces_restored_total,
+        "skipped_count": skipped_count,
+        "error_count": len(errors),
+        "cancelled": bool(cancel_event is not None and cancel_event.is_set()),
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "results": results,
+        "errors": errors,
+    }
+
+
+def upscale_media_folder(
+    folder_path: Path | str,
+    mode: str = "4k",
+    output_format: str = "png",
+    enhance_existing_4k: bool = False,
+    blur_correction: str = "off",
+    restore_faces: bool = False,
+    video_preset: str = "fast",
+    video_codec: str = "hevc_nvenc",
+    stabilize: bool = False,
+    night_denoise: bool = False,
+    progress_cb: Callable[..., None] | None = None,
+    manager: ModelManager | None = None,
+) -> dict[str, Any]:
+    """Auto-detect photos and videos inside folder_path and run each through its optimal 4K pipeline."""
+    from app.services.video_upscale import is_video_file, upscale_video_folder
+
+    root = Path(folder_path).resolve()
+    if not root.is_dir():
+        raise ValueError(f"Directory does not exist: {root}")
+
+    all_files = iter_files(root, skip_junk_dirs=True)
+    img_count = sum(1 for p in all_files if is_image_file(p))
+    vid_count = sum(1 for p in all_files if is_video_file(p))
+    has_images = img_count > 0
+    has_videos = vid_count > 0
+    cancel_event = getattr(progress_cb, "cancel_event", None)
+    t0 = time.perf_counter()
+
+    results: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    total_images = 0
+    total_videos = 0
+    deblurred_count = 0
+    diffusion_count = 0
+    faces_restored_total = 0
+
+    mgr = manager or get_model_manager()
+    devices = getattr(mgr, "devices", [])
+
+    # When a folder has BOTH photos and videos on a multi-GPU host, split GPUs to run both simultaneously!
+    if has_images and has_videos and len(devices) >= 2:
+        mgr.unload_all(except_key="upscaler:")
+        img_devs = devices[::2]
+        vid_devs = devices[1::2]
+        vid_variant = "fast" if video_preset == "fast" else "quality"
+        img_upscalers = [mgr.get_upscaler(device=d, variant="quality") for d in img_devs]
+        vid_upscalers = [mgr.get_upscaler(device=d, variant=vid_variant) for d in vid_devs]
+
+        prog_lock = threading.Lock()
+        prog_state = {"img_cur": 0, "vid_cur": 0}
+        grand_total = img_count + vid_count
+
+        def _make_sub_cb(kind: str) -> Callable[..., None]:
+            def _cb(**fields: Any) -> None:
+                if progress_cb is None:
+                    return
+                with prog_lock:
+                    if "current" in fields:
+                        prog_state[f"{kind}_cur"] = int(fields["current"])
+                    cur = prog_state["img_cur"] + prog_state["vid_cur"]
+                    stage = (
+                        f"Parallel 4K ({len(devices)} GPUs): "
+                        f"Photos {prog_state['img_cur']}/{img_count} · Videos {prog_state['vid_cur']}/{vid_count}"
+                    )
+                progress_cb(stage=stage, current=cur, total=grand_total)
+
+            if cancel_event is not None:
+                _cb.cancel_event = cancel_event  # type: ignore[attr-defined]
+                _cb.is_cancelled = cancel_event.is_set  # type: ignore[attr-defined]
+            return _cb
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            img_fut = pool.submit(
+                upscale_folder,
+                root,
+                mode=mode,
+                output_format=output_format,
+                enhance_existing_4k=enhance_existing_4k,
+                progress_cb=_make_sub_cb("img"),
+                manager=mgr,
+                variant="quality",
+                blur_correction=blur_correction,
+                restore_faces=restore_faces,
+                upscalers=img_upscalers,
+            )
+            vid_fut = pool.submit(
+                upscale_video_folder,
+                root,
+                preset=video_preset,
+                mode=mode if mode in {"4k", "4x"} else "4k",
+                codec=video_codec,
+                enhance_existing_4k=enhance_existing_4k,
+                stabilize=stabilize,
+                night_denoise=night_denoise,
+                progress_cb=_make_sub_cb("vid"),
+                manager=mgr,
+                upscalers=vid_upscalers,
+            )
+            img_res = img_fut.result()
+            vid_res = vid_fut.result()
+
+        total_images = img_res["total_images"]
+        deblurred_count = img_res["deblurred_count"]
+        diffusion_count = img_res["diffusion_count"]
+        faces_restored_total = img_res["faces_restored_total"]
+        for r in img_res["results"]:
+            r.setdefault("media_type", "image")
+            results.append(r)
+        errors.extend(img_res["errors"])
+
+        total_videos = vid_res["total_videos"]
+        for r in vid_res["results"]:
+            r.setdefault("media_type", "video")
+            results.append(r)
+        errors.extend(vid_res["errors"])
+    else:
+        if has_images:
+            img_res = upscale_folder(
+                root,
+                mode=mode,
+                output_format=output_format,
+                enhance_existing_4k=enhance_existing_4k,
+                progress_cb=progress_cb,
+                manager=mgr,
+                variant="quality",
+                blur_correction=blur_correction,
+                restore_faces=restore_faces,
+            )
+            total_images = img_res["total_images"]
+            deblurred_count = img_res["deblurred_count"]
+            diffusion_count = img_res["diffusion_count"]
+            faces_restored_total = img_res["faces_restored_total"]
+            for r in img_res["results"]:
+                r.setdefault("media_type", "image")
+                results.append(r)
+            errors.extend(img_res["errors"])
+
+        if has_videos and not (cancel_event is not None and cancel_event.is_set()):
+            vid_res = upscale_video_folder(
+                root,
+                preset=video_preset,
+                mode=mode if mode in {"4k", "4x"} else "4k",
+                codec=video_codec,
+                enhance_existing_4k=enhance_existing_4k,
+                stabilize=stabilize,
+                night_denoise=night_denoise,
+                progress_cb=progress_cb,
+                manager=mgr,
+            )
+            total_videos = vid_res["total_videos"]
+            for r in vid_res["results"]:
+                r.setdefault("media_type", "video")
+                results.append(r)
+            errors.extend(vid_res["errors"])
+
+    skipped_count = sum(1 for r in results if r.get("skipped"))
+    upscaled_count = len(results) - skipped_count
+    return {
+        "folder_path": str(root),
+        "output_dir": str(root / UPSCALED_DIR_NAME),
+        "total_images": total_images,
+        "total_videos": total_videos,
         "upscaled_count": upscaled_count,
         "deblurred_count": deblurred_count,
         "diffusion_count": diffusion_count,
