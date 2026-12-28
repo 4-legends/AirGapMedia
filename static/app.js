@@ -787,7 +787,8 @@ function syncUpscalerControls() {
   $("up-target-mode-field").classList.toggle("hidden", isDeblur);
   $("up-enhance-4k-field").classList.toggle("hidden", isDeblur);
   $("up-format-field").classList.toggle("hidden", isVideo);
-  $("up-blur-correction-field").classList.toggle("hidden", isVideo || isDeblur);
+  $("up-blur-correction-field").classList.toggle("hidden", isVideo);
+  $("up-restore-faces-field").classList.toggle("hidden", isVideo);
   $("up-video-preset-field").classList.toggle("hidden", !isVideo);
   $("up-video-codec-field").classList.toggle("hidden", !isVideo);
   $("up-run-btn").textContent = isDeblur
@@ -844,7 +845,8 @@ $("up-run-btn").addEventListener("click", async () => {
   const mode = isDeblur ? "1x" : $("up-target-mode").value;
   const outputFormat = $("up-format").value;
   const enhance = isDeblur ? true : $("up-enhance-4k").checked;
-  const blurCorrection = (isVideo || isDeblur) ? "off" : $("up-blur-correction").value;
+  const blurCorrection = isVideo ? "off" : $("up-blur-correction").value;
+  const restoreFaces = !isVideo && $("up-restore-faces").checked;
 
   $("up-run-btn").disabled = true;
   $("up-single-result").classList.add("hidden");
@@ -894,10 +896,11 @@ $("up-run-btn").addEventListener("click", async () => {
       form.append("enhance_existing_4k", String(enhance));
       form.append("variant", variant);
       form.append("blur_correction", blurCorrection);
+      form.append("restore_faces", String(restoreFaces));
       const stageMsg = isDeblur
-        ? "Fixing blur with 1x_DeBLR on GPU..."
-        : blurCorrection !== "off"
-          ? "Deblurring & upscaling to 4K on GPU..."
+        ? "Restoring blurry photo (NAFNet / Diffusion Rescue) on GPU..."
+        : blurCorrection !== "off" || restoreFaces
+          ? "Restoring & upscaling to 4K on GPU..."
           : "Upscaling with RealESRGAN_x4plus on GPU...";
       updateProgressUI("up", { stage: stageMsg, current: 0, total: 1 });
       const data = await apiJson("/api/upscale/upload", { method: "POST", body: form });
@@ -909,7 +912,15 @@ $("up-run-btn").addEventListener("click", async () => {
       const data = await apiJson("/api/upscale/path", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: targetPath, mode, output_format: outputFormat, enhance_existing_4k: enhance, variant, blur_correction: blurCorrection }),
+        body: JSON.stringify({
+          path: targetPath,
+          mode,
+          output_format: outputFormat,
+          enhance_existing_4k: enhance,
+          variant,
+          blur_correction: blurCorrection,
+          restore_faces: restoreFaces,
+        }),
       });
       if (data.mode === "batch") {
         const res = await pollJob(data.job_id, (j) => updateProgressUI("up", j));
@@ -955,11 +966,18 @@ function showSingleUpscale(res) {
   const sharpHtml = res.sharpness_before !== undefined
     ? `<span>Sharpness: ${res.sharpness_before} &rarr; <strong>${res.sharpness_after}</strong></span>`
     : "";
-  const deblurHtml = res.deblurred ? `<span>Blur Fix: <strong>Applied (1x_DeBLR)</strong></span>` : "";
+  const blurActionLabel = res.blur_action === "diffusion"
+    ? "Diffusion Rescue (Step 2)"
+    : res.blur_action === "nafnet"
+      ? "NAFNet Motion Deblur (Step 1)"
+      : "";
+  const deblurHtml = blurActionLabel ? `<span>Blur Fix: <strong>${blurActionLabel}</strong></span>` : "";
+  const faceHtml = res.faces_restored ? `<span>Faces Restored: <strong>${res.faces_restored}</strong></span>` : "";
   $("up-single-meta").innerHTML = `
     <span>${res.input_width}&times;${res.input_height} &rarr; <strong>${res.output_width}&times;${res.output_height}</strong></span>
     ${sharpHtml}
     ${deblurHtml}
+    ${faceHtml}
     <span>Size: <strong>${formatBytes(res.output_bytes)}</strong></span>
     <span>Time: <strong>${res.elapsed_sec}s</strong></span>
   `;
@@ -984,9 +1002,13 @@ function renderBatchUpscale() {
   const isVideo = state.batchIsVideo;
   $("up-batch-result").classList.remove("hidden");
   const deblurStat = res.deblurred_count ? `<span>Deblurred: <strong>${res.deblurred_count}</strong></span>` : "";
+  const diffStat = res.diffusion_count ? `<span>Diffusion Rescue: <strong>${res.diffusion_count}</strong></span>` : "";
+  const faceStat = res.faces_restored_total ? `<span>Faces Restored: <strong>${res.faces_restored_total}</strong></span>` : "";
   $("up-batch-meta").innerHTML = `
     <span>Processed: <strong>${res.upscaled_count}</strong></span>
     ${deblurStat}
+    ${diffStat}
+    ${faceStat}
     <span>Skipped (&ge;4K): <strong>${res.skipped_count}</strong></span>
     <span>Errors: <strong>${res.error_count}</strong></span>
     <span>Output: <code>${esc(res.output_dir)}</code></span>

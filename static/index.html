@@ -186,7 +186,7 @@
             <label for="up-task">Task</label>
             <select id="up-task">
               <option value="image_4k" selected>Upscale Image to 4K (RealESRGAN_x4plus)</option>
-              <option value="image_deblur">Fix Blurry Image (1x_DeBLR)</option>
+              <option value="image_deblur">Fix Blurry Image (Auto: NAFNet / Diffusion Rescue)</option>
               <option value="video_4k">Upscale Video to 4K (ffmpeg + RealESRGAN)</option>
             </select>
           </div>
@@ -209,10 +209,15 @@
             <label for="up-blur-correction">Blur Correction</label>
             <select id="up-blur-correction">
               <option value="off" selected>Off</option>
-              <option value="auto">Auto (blurry photos only)</option>
-              <option value="always">Always (1x_DeBLR &rarr; 4K)</option>
+              <option value="auto">Auto (NAFNet for shake, Diffusion for heavy blur)</option>
+              <option value="always">Always — Step 1: NAFNet Motion Deblur</option>
+              <option value="diffusion">Always — Step 2: Diffusion Out-of-Focus Rescue</option>
             </select>
           </div>
+          <label id="up-restore-faces-field" class="checkbox-field">
+            <input id="up-restore-faces" type="checkbox" />
+            <span>Restore blurry faces (GFPGANv1.4)</span>
+          </label>
           <div id="up-video-preset-field" class="field hidden">
             <label for="up-video-preset">Video Approach</label>
             <select id="up-video-preset">

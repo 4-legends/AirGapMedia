@@ -14,6 +14,9 @@ from huggingface_hub import try_to_load_from_cache
 from app.config import (
     DEBLUR_FILENAME,
     DEDUP_MODEL_ID,
+    DIFFUSION_RESCUE_MODEL_ID,
+    FACE_DETECTOR_FILENAME,
+    FACE_RESTORER_FILENAME,
     LOCAL_ONLY,
     MODELS_DIR,
     TRIAGE_MODEL_ID,
@@ -56,12 +59,24 @@ def is_video_fast_upscaler_cached() -> bool:
 
 
 def is_deblur_cached() -> bool:
-    """Return True if 1x_DeBLR.pth exists under MODELS_DIR."""
+    """Return True if NAFNet-REDS-width64.pth exists under MODELS_DIR."""
     return (MODELS_DIR / "deblur" / DEBLUR_FILENAME).is_file()
 
 
+def is_face_restorer_cached() -> bool:
+    """Return True if YuNet face detector and GFPGANv1.4 exist under MODELS_DIR."""
+    fdir = MODELS_DIR / "face"
+    return (fdir / FACE_DETECTOR_FILENAME).is_file() and (fdir / FACE_RESTORER_FILENAME).is_file()
+
+
+def is_diffusion_rescue_cached() -> bool:
+    """Return True if stabilityai/stable-diffusion-x4-upscaler is cached locally."""
+    cached = try_to_load_from_cache(repo_id=DIFFUSION_RESCUE_MODEL_ID, filename="model_index.json")
+    return isinstance(cached, str) and Path(cached).is_file()
+
+
 class ModelManager:
-    """Thread-safe lazy loader and multi-GPU memory manager for the 6 task-specific local models."""
+    """Thread-safe lazy loader and multi-GPU memory manager for the 8 task-specific local models."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -122,6 +137,29 @@ class ModelManager:
     def get_upscalers(self, variant: str = "quality") -> list[Any]:
         """Return one Upscaler4K replica per available GPU for parallel batch/video upscaling."""
         return [self.get_upscaler(dev, variant=variant) for dev in self.devices]
+
+    def get_face_restorer(self, device: torch.device | None = None) -> Any:
+        dev = device or self.device
+        key = f"upscaler:face:{dev}"
+        with self._lock:
+            if key not in self._models:
+                from app.models.restoration_model import FaceRestorer
+
+                self._models[key] = FaceRestorer(device=dev)
+            return self._models[key]
+
+    def get_face_restorers(self) -> list[Any]:
+        return [self.get_face_restorer(dev) for dev in self.devices]
+
+    def get_diffusion_rescuer(self, device: torch.device | None = None) -> Any:
+        dev = device or self.device
+        key = f"upscaler:diffusion:{dev}"
+        with self._lock:
+            if key not in self._models:
+                from app.models.restoration_model import DiffusionRescue
+
+                self._models[key] = DiffusionRescue(device=dev)
+            return self._models[key]
 
     def get_system_status(self) -> dict[str, Any]:
         """Report local compute hardware, privacy mode, active job, and local model cache readiness."""
@@ -186,9 +224,21 @@ class ModelManager:
             },
             "deblur_1x": {
                 "model_id": DEBLUR_FILENAME,
-                "task": "Blurry Image Restoration (1x Deblur)",
+                "task": "Motion Blur & Shake Restoration (NAFNet)",
                 "cached": is_deblur_cached(),
                 "loaded": any(k.startswith("upscaler:deblur:") for k in loaded_keys),
+            },
+            "face_gfpgan": {
+                "model_id": FACE_RESTORER_FILENAME,
+                "task": "Blurry Face Restoration (YuNet + GFPGANv1.4)",
+                "cached": is_face_restorer_cached(),
+                "loaded": any(k.startswith("upscaler:face:") for k in loaded_keys),
+            },
+            "diffusion_rescue": {
+                "model_id": DIFFUSION_RESCUE_MODEL_ID,
+                "task": "Heavy Out-of-Focus Diffusion Rescue (Step 2)",
+                "cached": is_diffusion_rescue_cached(),
+                "loaded": any(k.startswith("upscaler:diffusion:") for k in loaded_keys),
             },
         }
         return {

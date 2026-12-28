@@ -29,6 +29,9 @@ def _resolve_ext(output_format: str) -> str:
     return _FORMAT_EXT[fmt]
 
 
+_VALID_BLUR_MODES = frozenset({"off", "auto", "always", "diffusion"})
+
+
 def upscale_single_file(
     input_path: Path | str,
     output_path: Path | str | None = None,
@@ -40,10 +43,13 @@ def upscale_single_file(
     variant: str = "quality",
     blur_correction: str = "off",
     deblur_upscaler: Any | None = None,
+    restore_faces: bool = False,
+    face_restorer: Any | None = None,
+    diffusion_getter: Any | None = None,
 ) -> dict[str, Any]:
-    """Upscale or deblur one image file via spandrel without overwriting the original."""
-    if blur_correction not in {"off", "auto", "always"}:
-        raise ValueError("blur_correction must be 'off', 'auto', or 'always'")
+    """Upscale or deblur one image file via spandrel (+ optional GFPGAN faces & Diffusion Rescue)."""
+    if blur_correction not in _VALID_BLUR_MODES:
+        raise ValueError("blur_correction must be 'off', 'auto', 'always', or 'diffusion'")
     src = Path(input_path).resolve()
     if not src.is_file():
         raise FileNotFoundError(f"Input image not found: {src}")
@@ -55,7 +61,8 @@ def upscale_single_file(
 
     is_deblur = variant == "deblur"
     effective_mode = "1x" if is_deblur else mode
-    effective_blur = "off" if is_deblur else blur_correction
+    # In standalone Fix Blurry Image mode, 'off' defaults to 'auto' so heavy blur routes to Step 2 Diffusion.
+    effective_blur = ("auto" if blur_correction == "off" else blur_correction) if is_deblur else blur_correction
     ext = _resolve_ext(output_format)
     suffix_tag = "deblurred" if is_deblur else ("4x" if effective_mode == "4x" else "4k")
     if output_path is None:
@@ -79,17 +86,28 @@ def upscale_single_file(
         }
 
     mgr = manager or get_model_manager()
+    multi_stage = effective_blur != "off" or restore_faces
     if upscaler is None:
-        keep_prefix = "upscaler:" if effective_blur != "off" else f"upscaler:{variant}:"
+        keep_prefix = "upscaler:" if multi_stage else f"upscaler:{variant}:"
         mgr.unload_all(except_key=keep_prefix)
         upscaler = mgr.get_upscaler(variant=variant)
-    if effective_blur != "off" and deblur_upscaler is None:
-        deblur_upscaler = mgr.get_upscaler(device=getattr(upscaler, "device", None), variant="deblur")
+    dev = getattr(upscaler, "device", None)
+    if not is_deblur and effective_blur in {"auto", "always"} and deblur_upscaler is None:
+        deblur_upscaler = mgr.get_upscaler(device=dev, variant="deblur")
+    if restore_faces and face_restorer is None:
+        face_restorer = mgr.get_face_restorer(device=dev)
+    if effective_blur in {"auto", "diffusion"} and diffusion_getter is None and hasattr(mgr, "get_diffusion_rescuer"):
+        diffusion_getter = lambda: mgr.get_diffusion_rescuer(device=dev)
 
     t0 = time.perf_counter()
     extra_kwargs: dict[str, Any] = {}
-    if effective_blur != "off":
-        extra_kwargs = {"deblur_upscaler": deblur_upscaler, "blur_correction": effective_blur}
+    if effective_blur != "off" or face_restorer is not None:
+        extra_kwargs = {
+            "deblur_upscaler": deblur_upscaler,
+            "blur_correction": effective_blur,
+            "diffusion_getter": diffusion_getter,
+            "face_restorer": face_restorer,
+        }
     res = upscaler.upscale_image(
         src,
         dest,
@@ -112,6 +130,7 @@ def upscale_uploaded_bytes(
     manager: ModelManager | None = None,
     variant: str = "quality",
     blur_correction: str = "off",
+    restore_faces: bool = False,
 ) -> dict[str, Any]:
     """Persist uploaded image bytes under OUTPUTS_DIR/uploads and return upscale/deblur metadata."""
     safe_name = Path(filename or "upload.png").name
@@ -132,6 +151,7 @@ def upscale_uploaded_bytes(
         manager=manager,
         variant=variant,
         blur_correction=blur_correction,
+        restore_faces=restore_faces,
     )
 
 
@@ -144,16 +164,17 @@ def upscale_folder(
     manager: ModelManager | None = None,
     variant: str = "quality",
     blur_correction: str = "off",
+    restore_faces: bool = False,
 ) -> dict[str, Any]:
     """Batch upscale or deblur all images inside folder_path into _upscaled_4k/ or _deblurred/."""
-    if blur_correction not in {"off", "auto", "always"}:
-        raise ValueError("blur_correction must be 'off', 'auto', or 'always'")
+    if blur_correction not in _VALID_BLUR_MODES:
+        raise ValueError("blur_correction must be 'off', 'auto', 'always', or 'diffusion'")
     root = Path(folder_path).resolve()
     if not root.is_dir():
         raise ValueError(f"Directory does not exist: {root}")
 
     is_deblur = variant == "deblur"
-    effective_blur = "off" if is_deblur else blur_correction
+    effective_blur = ("auto" if blur_correction == "off" else blur_correction) if is_deblur else blur_correction
     ext = _resolve_ext(output_format)
     out_root = root / (DEBLURRED_DIR_NAME if is_deblur else UPSCALED_DIR_NAME)
     out_root.mkdir(parents=True, exist_ok=True)
@@ -165,10 +186,16 @@ def upscale_folder(
         progress_cb(stage=stage_label, current=0, total=total)
 
     mgr = manager or get_model_manager()
-    keep_prefix = "upscaler:" if effective_blur != "off" else f"upscaler:{variant}:"
+    multi_stage = effective_blur != "off" or restore_faces
+    keep_prefix = "upscaler:" if multi_stage else f"upscaler:{variant}:"
     mgr.unload_all(except_key=keep_prefix)
     upscalers = mgr.get_upscalers(variant=variant)
-    deblur_upscalers = mgr.get_upscalers(variant="deblur") if effective_blur != "off" else [None] * len(upscalers)
+    deblur_upscalers = (
+        mgr.get_upscalers(variant="deblur")
+        if (not is_deblur and effective_blur in {"auto", "always"})
+        else [None] * len(upscalers)
+    )
+    face_restorers = mgr.get_face_restorers() if restore_faces else [None] * len(upscalers)
     cancel_event = getattr(progress_cb, "cancel_event", None)
     results: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
@@ -187,8 +214,19 @@ def upscale_folder(
             cand = cand.with_name(f"{cand.stem}_{'deblurred' if is_deblur else '4k'}{cand.suffix}")
         work_pairs.append((src, unique_path(cand, reserved)))
 
-    def _worker(upscaler: Any, deblur_up: Any | None, shard: list[tuple[Path, Path]]) -> None:
+    def _worker(
+        upscaler: Any,
+        deblur_up: Any | None,
+        face_up: Any | None,
+        shard: list[tuple[Path, Path]],
+    ) -> None:
         nonlocal done
+        dev = getattr(upscaler, "device", None)
+        diff_getter = (
+            (lambda d=dev: mgr.get_diffusion_rescuer(device=d))
+            if (effective_blur in {"auto", "diffusion"} and hasattr(mgr, "get_diffusion_rescuer"))
+            else None
+        )
         for src, dest in shard:
             if cancel_event is not None and cancel_event.is_set():
                 break
@@ -206,6 +244,9 @@ def upscale_folder(
                     variant=variant,
                     blur_correction=effective_blur,
                     deblur_upscaler=deblur_up,
+                    restore_faces=restore_faces,
+                    face_restorer=face_up,
+                    diffusion_getter=diff_getter,
                 )
             except Exception as exc:
                 err = {"path": str(src), "error": str(exc)}
@@ -219,12 +260,12 @@ def upscale_folder(
             if progress_cb is not None:
                 progress_cb(stage=f"{stage_label} ({len(upscalers)} GPU)", current=cur, total=total)
 
-    # One worker thread per GPU, each with its own RealESRGAN replica.
+    # One worker thread per GPU, each with its own model replicas.
     shards = [work_pairs[i :: len(upscalers)] for i in range(len(upscalers))]
     with ThreadPoolExecutor(max_workers=len(upscalers)) as pool:
         futs = [
-            pool.submit(_worker, up, deb, shard)
-            for up, deb, shard in zip(upscalers, deblur_upscalers, shards)
+            pool.submit(_worker, up, deb, face, shard)
+            for up, deb, face, shard in zip(upscalers, deblur_upscalers, face_restorers, shards)
             if shard
         ]
         for f in futs:
@@ -234,6 +275,8 @@ def upscale_folder(
     skipped_count = sum(1 for r in results if r.get("skipped"))
     upscaled_count = len(results) - skipped_count
     deblurred_count = sum(1 for r in results if r.get("deblurred"))
+    diffusion_count = sum(1 for r in results if r.get("blur_action") == "diffusion")
+    faces_restored_total = sum(int(r.get("faces_restored", 0)) for r in results)
 
     return {
         "folder_path": str(root),
@@ -241,6 +284,8 @@ def upscale_folder(
         "total_images": total,
         "upscaled_count": upscaled_count,
         "deblurred_count": deblurred_count,
+        "diffusion_count": diffusion_count,
+        "faces_restored_total": faces_restored_total,
         "skipped_count": skipped_count,
         "error_count": len(errors),
         "cancelled": bool(cancel_event is not None and cancel_event.is_set()),

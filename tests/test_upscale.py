@@ -148,19 +148,29 @@ def test_4x_mode_does_not_skip_existing_4k_image(tmp_path: Path, monkeypatch) ->
 
 
 def test_blur_correction_off_auto_and_always(tmp_path: Path) -> None:
-    blurry = tmp_path / "blurry.png"
+    heavy_blur = tmp_path / "heavy_blur.png"
     sharp = tmp_path / "sharp.png"
-    # Solid image has sharpness 0.0 (blurry); checkerboard has high sharpness.
-    Image.new("RGB", (32, 32), (100, 100, 100)).save(blurry, format="PNG")
-    checker = np.indices((32, 32)).sum(axis=0) % 2 * 255
-    Image.fromarray(np.stack([checker, checker, checker], axis=-1).astype(np.uint8), mode="RGB").save(sharp, format="PNG")
+    # Solid image has denoised sharpness 0.0 (heavy_blur); high-contrast wide stripes survive 3x3 median (sharp).
+    Image.new("RGB", (64, 64), (100, 100, 100)).save(heavy_blur, format="PNG")
+    stripes = ((np.indices((64, 64))[1] // 4) % 2 * 255).astype(np.uint8)
+    Image.fromarray(np.stack([stripes, stripes, stripes], axis=-1), mode="RGB").save(sharp, format="PNG")
 
-    calls = {"deblur": 0}
+    calls = {"nafnet": 0, "diffusion": 0, "face": 0}
 
     class _CountingDeblur(nn.Module):
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            calls["deblur"] += 1
+            calls["nafnet"] += 1
             return x
+
+    class _CountingDiffusion:
+        def rescue_image(self, img_rgb: Image.Image, target_size: tuple[int, int]) -> Image.Image:
+            calls["diffusion"] += 1
+            return img_rgb.resize(target_size, Image.Resampling.LANCZOS)
+
+    class _CountingFace:
+        def restore_faces(self, img_rgb: Image.Image) -> tuple[Image.Image, int]:
+            calls["face"] += 1
+            return img_rgb, 2
 
     up = object.__new__(Upscaler4K)
     up.device = torch.device("cpu")
@@ -176,21 +186,37 @@ def test_blur_correction_off_auto_and_always(tmp_path: Path) -> None:
     deb.model = _CountingDeblur().eval()
     deb.use_half = False
 
-    # Off: never runs deblur
-    r_off = up.upscale_image(blurry, tmp_path / "o1.png", mode="4x", deblur_upscaler=deb, blur_correction="off")
-    assert r_off["deblurred"] is False
-    assert calls["deblur"] == 0
+    # Off: never runs deblur or diffusion
+    r_off = up.upscale_image(
+        heavy_blur, tmp_path / "o1.png", mode="4x",
+        deblur_upscaler=deb, diffusion_getter=_CountingDiffusion, blur_correction="off",
+    )
+    assert r_off["blur_action"] == "none"
+    assert calls["nafnet"] == 0 and calls["diffusion"] == 0
 
-    # Auto: runs deblur on blurry, skips on sharp
-    r_auto_blur = up.upscale_image(blurry, tmp_path / "o2.png", mode="4x", deblur_upscaler=deb, blur_correction="auto")
-    assert r_auto_blur["deblurred"] is True
-    assert calls["deblur"] == 1
+    # Auto on heavy_blur: routes directly to Step 2 Diffusion Rescue
+    r_auto_heavy = up.upscale_image(
+        heavy_blur, tmp_path / "o2.png", mode="4x",
+        deblur_upscaler=deb, diffusion_getter=_CountingDiffusion, blur_correction="auto",
+    )
+    assert r_auto_heavy["blur_level"] == "heavy_blur"
+    assert r_auto_heavy["blur_action"] == "diffusion"
+    assert calls["diffusion"] == 1 and calls["nafnet"] == 0
 
-    r_auto_sharp = up.upscale_image(sharp, tmp_path / "o3.png", mode="4x", deblur_upscaler=deb, blur_correction="auto")
-    assert r_auto_sharp["deblurred"] is False
-    assert calls["deblur"] == 1
+    # Auto on sharp: skips both NAFNet and Diffusion
+    r_auto_sharp = up.upscale_image(
+        sharp, tmp_path / "o3.png", mode="4x",
+        deblur_upscaler=deb, diffusion_getter=_CountingDiffusion, blur_correction="auto",
+    )
+    assert r_auto_sharp["blur_level"] == "sharp"
+    assert r_auto_sharp["blur_action"] == "none"
+    assert calls["diffusion"] == 1 and calls["nafnet"] == 0
 
-    # Always: runs deblur even on sharp
-    r_always = up.upscale_image(sharp, tmp_path / "o4.png", mode="4x", deblur_upscaler=deb, blur_correction="always")
-    assert r_always["deblurred"] is True
-    assert calls["deblur"] == 2
+    # Always (Step 1 NAFNet) + Face Restoration: runs NAFNet + face restorer
+    r_always = up.upscale_image(
+        sharp, tmp_path / "o4.png", mode="4x",
+        deblur_upscaler=deb, blur_correction="always", face_restorer=_CountingFace(),
+    )
+    assert r_always["blur_action"] == "nafnet"
+    assert r_always["faces_restored"] == 2
+    assert calls["nafnet"] == 1 and calls["face"] == 1

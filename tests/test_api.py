@@ -30,6 +30,8 @@ def test_status_reports_local_privacy_and_models() -> None:
         "upscaler_realesrgan",
         "video_fast_realesrgan",
         "deblur_1x",
+        "face_gfpgan",
+        "diffusion_rescue",
     }
 
 

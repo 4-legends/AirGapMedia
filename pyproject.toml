@@ -21,6 +21,8 @@ dependencies = [
     "sentencepiece>=0.2",
     "spandrel>=0.4",
     "pyiqa>=0.1.14",
+    "diffusers>=0.43.0",
+    "accelerate>=1.16.0",
 ]
 
 [dependency-groups]

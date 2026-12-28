@@ -25,6 +25,7 @@ from app.config import (
     VIDEO_FAST_MODEL_FILENAME,
     VIDEO_FAST_MODEL_URL,
 )
+from app.models.restoration_model import classify_blur_level
 from app.models.triage_model import compute_image_diagnostics
 
 
@@ -217,9 +218,10 @@ class Upscaler4K:
         output_format: str | None = None,
         deblur_upscaler: Any | None = None,
         blur_correction: str = "off",
-        auto_blur_threshold: float = 80.0,
+        diffusion_getter: Any | None = None,
+        face_restorer: Any | None = None,
     ) -> dict[str, Any]:
-        """Upscale input_path and save to output_path without ever overwriting input_path."""
+        """Upscale/deblur input_path and save to output_path without ever overwriting input_path."""
         in_resolved = input_path.resolve()
         out_resolved = output_path.resolve()
         if in_resolved == out_resolved:
@@ -234,40 +236,63 @@ class Upscaler4K:
         rgb = img.convert("RGB")
         orig_w, orig_h = rgb.size
         sharp_before = compute_image_diagnostics(rgb)["sharpness"]
+        blur_level, denoised_sharpness = classify_blur_level(rgb)
+        target_w, target_h = compute_target_size(orig_w, orig_h, mode=mode, target_long_edge=target_long_edge)
 
-        arr = np.asarray(rgb, dtype=np.float32) / 255.0
-        tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(self.device)
+        # Decide Step 1 (NAFNet) vs Step 2 (Diffusion Rescue) vs direct pass.
+        is_standalone_deblur = getattr(self, "variant", "quality") == "deblur"
+        use_diffusion = False
+        use_nafnet_prepass = False
+        if blur_correction == "diffusion":
+            use_diffusion = True
+        elif blur_correction == "auto":
+            if blur_level == "heavy_blur" and diffusion_getter is not None:
+                use_diffusion = True
+            elif blur_level == "mild_blur" and not is_standalone_deblur and deblur_upscaler is not None:
+                use_nafnet_prepass = True
+        elif blur_correction == "always" and not is_standalone_deblur and deblur_upscaler is not None:
+            use_nafnet_prepass = True
 
-        deblurred = False
-        if deblur_upscaler is not None and (
-            blur_correction == "always"
-            or (blur_correction == "auto" and sharp_before < auto_blur_threshold)
-        ):
-            deblur_tensor = tiled_upscale_tensor(
-                deblur_upscaler.model,
+        blur_action = "none"
+        if use_diffusion and diffusion_getter is not None:
+            rescuer = diffusion_getter() if callable(diffusion_getter) else diffusion_getter
+            result = rescuer.rescue_image(rgb, (target_w, target_h))
+            blur_action = "diffusion"
+        else:
+            arr = np.asarray(rgb, dtype=np.float32) / 255.0
+            tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(self.device)
+
+            if use_nafnet_prepass and deblur_upscaler is not None:
+                deblur_tensor = tiled_upscale_tensor(
+                    deblur_upscaler.model,
+                    tensor,
+                    scale=deblur_upscaler.scale,
+                    tile_size=512,
+                    tile_pad=32,
+                    use_half=deblur_upscaler.use_half,
+                )
+                tensor = deblur_tensor.to(self.device)
+                blur_action = "nafnet"
+            elif is_standalone_deblur:
+                blur_action = "nafnet"
+
+            up_tensor = tiled_upscale_tensor(
+                self.model,
                 tensor,
-                scale=deblur_upscaler.scale,
+                scale=self.scale,
                 tile_size=512,
                 tile_pad=32,
-                use_half=deblur_upscaler.use_half,
+                use_half=self.use_half,
             )
-            tensor = deblur_tensor.to(self.device)
-            deblurred = True
+            up_arr = (up_tensor.squeeze(0).permute(1, 2, 0).numpy() * 255.0).round().clip(0, 255).astype(np.uint8)
+            result = Image.fromarray(up_arr, mode="RGB")
 
-        up_tensor = tiled_upscale_tensor(
-            self.model,
-            tensor,
-            scale=self.scale,
-            tile_size=512,
-            tile_pad=32,
-            use_half=self.use_half,
-        )
-        up_arr = (up_tensor.squeeze(0).permute(1, 2, 0).numpy() * 255.0).round().clip(0, 255).astype(np.uint8)
-        result = Image.fromarray(up_arr, mode="RGB")
+            if result.size != (target_w, target_h):
+                result = result.resize((target_w, target_h), Image.Resampling.LANCZOS)
 
-        target_w, target_h = compute_target_size(orig_w, orig_h, mode=mode, target_long_edge=target_long_edge)
-        if result.size != (target_w, target_h):
-            result = result.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        faces_restored = 0
+        if face_restorer is not None:
+            result, faces_restored = face_restorer.restore_faces(result)
 
         fmt = (output_format or out_resolved.suffix.lstrip(".") or "png").upper()
         if fmt == "JPG":
@@ -298,7 +323,11 @@ class Upscaler4K:
             "output_bytes": out_resolved.stat().st_size,
             "sharpness_before": sharp_before,
             "sharpness_after": sharp_after,
-            "deblurred": deblurred,
+            "denoised_sharpness": denoised_sharpness,
+            "blur_level": blur_level,
+            "blur_action": blur_action,
+            "deblurred": blur_action != "none",
+            "faces_restored": faces_restored,
             "mode": mode,
             "variant": getattr(self, "variant", "quality"),
             "format": fmt,

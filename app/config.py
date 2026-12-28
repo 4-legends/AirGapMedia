@@ -99,5 +99,12 @@ VIDEO_FAST_MODEL_FILENAME: str = "realesr-general-x4v3.pth"
 VIDEO_FAST_MODEL_URL: str = (
     "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth"
 )
-DEBLUR_REPO_ID: str = "utnah/esrgan"
-DEBLUR_FILENAME: str = "1x_DeBLR.pth"
+DEBLUR_REPO_ID: str = "nyanko7/nafnet-models"
+DEBLUR_FILENAME: str = "NAFNet-REDS-width64.pth"
+FACE_DETECTOR_REPO_ID: str = "opencv/face_detection_yunet"
+FACE_DETECTOR_FILENAME: str = "face_detection_yunet_2023mar.onnx"
+FACE_RESTORER_FILENAME: str = "GFPGANv1.4.pth"
+FACE_RESTORER_URL: str = (
+    "https://github.com/TencentARC/GFPGAN/releases/download/v1.3.4/GFPGANv1.4.pth"
+)
+DIFFUSION_RESCUE_MODEL_ID: str = "stabilityai/stable-diffusion-x4-upscaler"
